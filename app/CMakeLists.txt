@@ -58,6 +58,8 @@ target_link_libraries(imgui_lib PUBLIC SDL2)
 set(SRC ${REPO_ROOT}/src)
 add_library(main SHARED
   ${SRC}/math3d.c
+  ${SRC}/map_scene.c
+  ${SRC}/select.c
   ${SRC}/viewport.c
   ${SRC}/ui.cpp
   ${SRC}/main.cpp)
