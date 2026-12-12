@@ -51,8 +51,7 @@ target_include_directories(imgui_lib PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_D
 target_compile_definitions(imgui_lib PUBLIC
   IMGUI_IMPL_OPENGL_ES2
   IMGUI_DISABLE_DEMO_WINDOWS
-  IMGUI_DISABLE_DEBUG_TOOLS
-  IMGUI_DISABLE_DEFAULT_FILE_FUNCTIONS)
+  IMGUI_DISABLE_DEBUG_TOOLS)
 target_compile_options(imgui_lib PRIVATE -fno-exceptions -fno-rtti)
 target_link_libraries(imgui_lib PUBLIC SDL2)
 
