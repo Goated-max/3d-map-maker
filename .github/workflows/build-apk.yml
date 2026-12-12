@@ -1,0 +1,30 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install SDK/NDK
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;25.1.8937393" "cmake;3.22.1"
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.4'
+      - name: Build release APK
+        run: gradle --no-daemon :app:assembleRelease
+      - name: Enforce 5MB limit
+        run: |
+          f=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          s=$(stat -c%s "$f"); echo "APK bytes: $s"
+          test "$s" -lt 5242880
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesh-apk
+          path: app/build/outputs/apk/release/*.apk
