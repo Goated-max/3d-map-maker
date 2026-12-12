@@ -1,10 +1,17 @@
 #include "ui.h"
+#include "map_scene.h"
 #include "imgui.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl3.h"
+#include <stdio.h>
 
 static float s_dp = 1.0f;
-static ImVec2 s_tb0, s_tb1, s_sb0, s_sb1;
+static ImVec2 s_tb0, s_tb1, s_sb0, s_sb1, s_pl0, s_pl1, s_mn0, s_mn1;
+
+static const float kSnap[3] = { 0.25f, 0.5f, 1.0f };
+static const char *kSnapLbl[3] = { "0.25m", "0.5m", "1.0m" };
+static const char *kToolLbl[4] = { "Select", "Move", "Rotate", "Scale" };
+static const char *kAxisLbl[4] = { "Free", "X", "Y", "Z" };
 
 static void apply_theme(float dp) {
     ImGui::StyleColorsDark();
@@ -51,9 +58,45 @@ void ui_shutdown() {
 
 void ui_process_event(const SDL_Event *e) { ImGui_ImplSDL2_ProcessEvent(e); }
 
+static bool in_rect(float x, float y, const ImVec2 &a, const ImVec2 &b) {
+    return x >= a.x && x <= b.x && y >= a.y && y <= b.y;
+}
+
 bool ui_hit(float x, float y) {
-    return (x >= s_tb0.x && x <= s_tb1.x && y >= s_tb0.y && y <= s_tb1.y) ||
-           (x >= s_sb0.x && x <= s_sb1.x && y >= s_sb0.y && y <= s_sb1.y);
+    return in_rect(x, y, s_tb0, s_tb1) || in_rect(x, y, s_sb0, s_sb1) ||
+           in_rect(x, y, s_pl0, s_pl1) || in_rect(x, y, s_mn0, s_mn1);
+}
+
+float ui_snap_step(const UiState *st) {
+    int i = st->snap_idx;
+    if (i < 0) i = 0;
+    if (i > 2) i = 2;
+    return kSnap[i];
+}
+
+static void grab_rect(ImVec2 &a, ImVec2 &b) {
+    a = ImGui::GetWindowPos();
+    ImVec2 s = ImGui::GetWindowSize();
+    b = ImVec2(a.x + s.x, a.y + s.y);
+}
+
+static bool cbtn(const char *label, ImVec2 size, bool active) {
+    if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.44f, 0.86f, 1.0f));
+    bool r = ImGui::Button(label, size);
+    if (active) ImGui::PopStyleColor();
+    return r;
+}
+
+/* toolbar button that wraps to a new row when out of horizontal space */
+static bool bar_btn(const char *label, float h, float limit, bool &first, bool active, bool enabled) {
+    const ImGuiStyle &sty = ImGui::GetStyle();
+    float w = ImGui::CalcTextSize(label).x + sty.FramePadding.x * 2.0f;
+    if (!first && ImGui::GetItemRectMax().x + sty.ItemSpacing.x + w <= limit) ImGui::SameLine();
+    first = false;
+    if (!enabled) ImGui::BeginDisabled();
+    bool r = cbtn(label, ImVec2(0, h), active);
+    if (!enabled) ImGui::EndDisabled();
+    return r && enabled;
 }
 
 void ui_frame(UiState *st, const OrbitCam *cam) {
@@ -68,21 +111,62 @@ void ui_frame(UiState *st, const OrbitCam *cam) {
                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                 ImGuiWindowFlags_NoNav;
 
-    /* floating top toolbar */
+    /* ---- floating top bar ---- */
     ImGui::SetNextWindowPos(ImVec2(12.0f * dp, 12.0f * dp));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(disp.x - 24.0f * dp, disp.y));
     ImGui::Begin("##toolbar", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize);
-    if (ImGui::Button("Reset View", ImVec2(0, btn))) st->reset_view = 1;
-    ImGui::SameLine();
-    bool on = st->show_grid != 0;
-    if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.44f, 0.86f, 1.0f));
-    if (ImGui::Button(on ? "Grid: On" : "Grid: Off", ImVec2(0, btn))) st->show_grid = !st->show_grid;
-    if (on) ImGui::PopStyleColor();
-    s_tb0 = ImGui::GetWindowPos();
-    ImVec2 sz = ImGui::GetWindowSize();
-    s_tb1 = ImVec2(s_tb0.x + sz.x, s_tb0.y + sz.y);
+    {
+        float limit = disp.x - 12.0f * dp - ImGui::GetStyle().WindowPadding.x;
+        bool first = true;
+        bool on = st->show_grid != 0;
+        if (bar_btn("Add Piece", btn, limit, first, st->add_open != 0, true)) st->add_open = !st->add_open;
+        if (bar_btn("Duplicate", btn, limit, first, false, st->has_sel != 0)) st->do_dup = 1;
+        if (bar_btn("Delete", btn, limit, first, false, st->has_sel != 0)) st->do_del = 1;
+        if (bar_btn("Export .OBJ", btn, limit, first, false, st->n_blocks > 0)) st->do_export = 1;
+        if (bar_btn("Reset View", btn, limit, first, false, true)) st->reset_view = 1;
+        if (bar_btn(on ? "Grid: On" : "Grid: Off", btn, limit, first, on, true)) st->show_grid = !st->show_grid;
+    }
+    grab_rect(s_tb0, s_tb1);
     ImGui::End();
 
-    /* bottom status bar */
+    /* ---- left tool palette ---- */
+    const float py = s_tb1.y + 8.0f * dp;
+    const ImVec2 bs(84.0f * dp, btn);
+    ImGui::SetNextWindowPos(ImVec2(12.0f * dp, py));
+    ImGui::Begin("##palette", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize);
+    for (int t = 0; t < 4; t++) {
+        if (cbtn(kToolLbl[t], bs, st->tool == t)) st->tool = t;
+        if ((t & 1) == 0) ImGui::SameLine();
+    }
+    if (cbtn("Snap", bs, st->snap_on != 0)) st->snap_on = !st->snap_on;
+    ImGui::SameLine();
+    if (ImGui::Button(kSnapLbl[st->snap_idx < 0 || st->snap_idx > 2 ? 1 : st->snap_idx], bs))
+        st->snap_idx = (st->snap_idx + 1) % 3;
+    for (int a = 1; a <= 3; a++) {
+        if (cbtn(kAxisLbl[a], bs, st->axis == a)) st->axis = (st->axis == a) ? AXIS_FREE : a;
+        if (a == 1 || a == 3) ImGui::SameLine();
+    }
+    if (a_free_dummy_guard: 0) {}
+    grab_rect(s_pl0, s_pl1);
+    ImGui::End();
+
+    /* ---- Add Piece menu ---- */
+    if (st->add_open) {
+        ImGui::SetNextWindowPos(ImVec2(s_pl1.x + 8.0f * dp, py));
+        ImGui::Begin("##addmenu", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize);
+        for (int t = 0; t < BLK_COUNT; t++) {
+            if (ImGui::Button(block_type_name(t), ImVec2(110.0f * dp, btn))) {
+                st->add_type = t;
+                st->add_open = 0;
+            }
+        }
+        grab_rect(s_mn0, s_mn1);
+        ImGui::End();
+    } else {
+        s_mn0 = s_mn1 = ImVec2(0, 0);
+    }
+
+    /* ---- bottom status bar ---- */
     const ImGuiStyle &sty = ImGui::GetStyle();
     float sh = ImGui::GetTextLineHeight() + sty.WindowPadding.y * 2.0f;
     ImGui::SetNextWindowPos(ImVec2(0, disp.y - sh));
@@ -90,10 +174,13 @@ void ui_frame(UiState *st, const OrbitCam *cam) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::Begin("##status", nullptr, fl | ImGuiWindowFlags_NoBringToFrontOnFocus);
     vec3 p = cam_position(cam);
-    ImGui::Text("FPS %.0f  |  Cam %.2f, %.2f, %.2f  |  Hover %s  |  Pressure %.2f",
-                st->fps, p.x, p.y, p.z, st->hover ? "yes" : "no", st->pressure);
+    ImGui::Text("FPS %.0f | %s | Axis %s | Snap %s | Blocks %d | Cam %.1f,%.1f,%.1f | Hover %s | Prs %.2f%s%s",
+                st->fps, kToolLbl[st->tool & 3], kAxisLbl[st->axis & 3],
+                st->snap_on ? kSnapLbl[st->snap_idx < 0 || st->snap_idx > 2 ? 1 : st->snap_idx] : "Off",
+                st->n_blocks, p.x, p.y, p.z, st->hover ? "yes" : "no", st->pressure,
+                st->msg[0] ? " | " : "", st->msg);
     s_sb0 = ImGui::GetWindowPos();
-    sz = ImGui::GetWindowSize();
+    ImVec2 sz = ImGui::GetWindowSize();
     s_sb1 = ImVec2(s_sb0.x + sz.x, s_sb0.y + sz.y);
     ImGui::End();
     ImGui::PopStyleVar();
