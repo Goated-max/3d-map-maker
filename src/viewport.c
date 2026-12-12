@@ -12,9 +12,8 @@
 #define LOGE(...) fprintf(stderr, __VA_ARGS__)
 #endif
 
-/* ---- flat dynamic arrays, integer-indexed ---- */
+/* ---- flat dynamic array (grid build) ---- */
 typedef struct { float *d; int n, cap; } FArr;
-typedef struct { uint16_t *d; int n, cap; } IArr;
 
 static int farr_push(FArr *a, const float *s, int c) {
     if (a->n + c > a->cap) {
@@ -25,19 +24,6 @@ static int farr_push(FArr *a, const float *s, int c) {
         a->d = p; a->cap = nc;
     }
     memcpy(a->d + a->n, s, (size_t)c * sizeof(float));
-    a->n += c;
-    return 1;
-}
-
-static int iarr_push(IArr *a, const uint16_t *s, int c) {
-    if (a->n + c > a->cap) {
-        int nc = a->cap ? a->cap : 64;
-        while (nc < a->n + c) nc *= 2;
-        uint16_t *p = (uint16_t *)realloc(a->d, (size_t)nc * sizeof(uint16_t));
-        if (!p) return 0;
-        a->d = p; a->cap = nc;
-    }
-    memcpy(a->d + a->n, s, (size_t)c * sizeof(uint16_t));
     a->n += c;
     return 1;
 }
@@ -62,19 +48,32 @@ static const char *MESH_VS =
     "attribute vec3 aPos;\n"
     "attribute vec3 aNrm;\n"
     "uniform mat4 uMVP;\n"
+    "uniform mat3 uNrm;\n"
     "varying vec3 vN;\n"
-    "void main(){ vN = aNrm; gl_Position = uMVP * vec4(aPos, 1.0); }\n";
+    "void main(){ vN = uNrm * aNrm; gl_Position = uMVP * vec4(aPos, 1.0); }\n";
 
 static const char *MESH_FS =
     "#version 100\n"
     "precision mediump float;\n"
     "varying vec3 vN;\n"
     "uniform vec3 uLight;\n"
+    "uniform vec3 uCol;\n"
     "void main(){\n"
     "  float d = max(dot(normalize(vN), uLight), 0.0);\n"
-    "  vec3 c = vec3(0.62, 0.65, 0.72) * (0.28 + 0.72 * d);\n"
-    "  gl_FragColor = vec4(c, 1.0);\n"
+    "  gl_FragColor = vec4(uCol * (0.28 + 0.72 * d), 1.0);\n"
     "}\n";
+
+static const char *LINE_VS =
+    "#version 100\n"
+    "attribute vec3 aPos;\n"
+    "uniform mat4 uMVP;\n"
+    "void main(){ gl_Position = uMVP * vec4(aPos, 1.0); }\n";
+
+static const char *LINE_FS =
+    "#version 100\n"
+    "precision mediump float;\n"
+    "uniform vec3 uColor;\n"
+    "void main(){ gl_FragColor = vec4(uColor, 1.0); }\n";
 
 static GLuint compile(GLenum type, const char *src) {
     GLuint s = glCreateShader(type);
@@ -100,7 +99,7 @@ static GLuint make_prog(const char *vs, const char *fs, const char *a1) {
     glAttachShader(p, v);
     glAttachShader(p, f);
     glBindAttribLocation(p, 0, "aPos");
-    glBindAttribLocation(p, 1, a1);
+    if (a1) glBindAttribLocation(p, 1, a1);
     glLinkProgram(p);
     glDeleteShader(v);
     glDeleteShader(f);
@@ -118,46 +117,19 @@ static GLuint make_prog(const char *vs, const char *fs, const char *a1) {
 
 /* ---- state ---- */
 static struct {
-    GLuint gridProg, meshProg;
-    GLint gridMVP, meshMVP, meshLight;
-    GLuint gridVbo, cubeVbo, cubeIbo;
-    int gridVerts, cubeIdx;
-    FArr cubeV;  /* 6 floats/vertex: pos, normal */
-    IArr cubeI;
-    FArr gridV;  /* 6 floats/vertex: pos, color */
+    GLuint gridProg, meshProg, lineProg;
+    GLint gridMVP, meshMVP, meshNrm, meshLight, meshCol, lineMVP, lineCol;
+    GLuint gridVbo, primVbo, primIbo, lineVbo;
+    int gridVerts;
+    FArr gridV; /* 6 floats/vertex: pos, color */
 } g;
-
-/* normal(3) + 4 CCW corners(12); cube spans x,y in [-1,1], z in [0,2] */
-static const float kFace[6][15] = {
-    { 1, 0, 0,   1,-1,0,  1, 1,0,  1, 1,2,  1,-1,2 },
-    {-1, 0, 0,  -1, 1,0, -1,-1,0, -1,-1,2, -1, 1,2 },
-    { 0, 1, 0,   1, 1,0, -1, 1,0, -1, 1,2,  1, 1,2 },
-    { 0,-1, 0,  -1,-1,0,  1,-1,0,  1,-1,2, -1,-1,2 },
-    { 0, 0, 1,  -1,-1,2,  1,-1,2,  1, 1,2, -1, 1,2 },
-    { 0, 0,-1,  -1, 1,0,  1, 1,0,  1,-1,0, -1,-1,0 },
-};
-
-static void build_cube(void) {
-    for (int f = 0; f < 6; f++) {
-        uint16_t base = (uint16_t)(g.cubeV.n / 6);
-        for (int k = 0; k < 4; k++) {
-            float v[6];
-            memcpy(v, &kFace[f][3 + k * 3], 3 * sizeof(float));
-            memcpy(v + 3, &kFace[f][0], 3 * sizeof(float));
-            farr_push(&g.cubeV, v, 6);
-        }
-        uint16_t idx[6] = { base, (uint16_t)(base + 1), (uint16_t)(base + 2),
-                            base, (uint16_t)(base + 2), (uint16_t)(base + 3) };
-        iarr_push(&g.cubeI, idx, 6);
-    }
-}
 
 static void build_grid(void) {
     const int N = 10;
     for (int i = -N; i <= N; i++) {
         float gr = (i % 5 == 0) ? 0.36f : 0.24f;
-        float cy[3] = { gr, gr, gr }; /* line parallel to Y at x=i */
-        float cx[3] = { gr, gr, gr }; /* line parallel to X at y=i */
+        float cy[3] = { gr, gr, gr };
+        float cx[3] = { gr, gr, gr };
         if (i == 0) {
             cy[0] = 0.35f; cy[1] = 0.68f; cy[2] = 0.25f; /* Y axis: green */
             cx[0] = 0.78f; cx[1] = 0.25f; cx[2] = 0.25f; /* X axis: red */
@@ -175,29 +147,42 @@ static void build_grid(void) {
 
 int viewport_init(void) {
     memset(&g, 0, sizeof g);
+    if (!prim_build()) return 0;
     g.gridProg = make_prog(GRID_VS, GRID_FS, "aCol");
     g.meshProg = make_prog(MESH_VS, MESH_FS, "aNrm");
-    if (!g.gridProg || !g.meshProg) return 0;
-    g.gridMVP = glGetUniformLocation(g.gridProg, "uMVP");
-    g.meshMVP = glGetUniformLocation(g.meshProg, "uMVP");
+    g.lineProg = make_prog(LINE_VS, LINE_FS, NULL);
+    if (!g.gridProg || !g.meshProg || !g.lineProg) return 0;
+    g.gridMVP   = glGetUniformLocation(g.gridProg, "uMVP");
+    g.meshMVP   = glGetUniformLocation(g.meshProg, "uMVP");
+    g.meshNrm   = glGetUniformLocation(g.meshProg, "uNrm");
     g.meshLight = glGetUniformLocation(g.meshProg, "uLight");
+    g.meshCol   = glGetUniformLocation(g.meshProg, "uCol");
+    g.lineMVP   = glGetUniformLocation(g.lineProg, "uMVP");
+    g.lineCol   = glGetUniformLocation(g.lineProg, "uColor");
 
     build_grid();
-    build_cube();
     g.gridVerts = g.gridV.n / 6;
-    g.cubeIdx = g.cubeI.n;
+
+    int nf = 0, ni = 0, nl = 0;
+    const float *pv = prim_verts(&nf);
+    const uint16_t *pi = prim_indices(&ni);
+    const float *pl = prim_lines(&nl);
 
     glGenBuffers(1, &g.gridVbo);
     glBindBuffer(GL_ARRAY_BUFFER, g.gridVbo);
     glBufferData(GL_ARRAY_BUFFER, g.gridV.n * (GLsizeiptr)sizeof(float), g.gridV.d, GL_STATIC_DRAW);
 
-    glGenBuffers(1, &g.cubeVbo);
-    glBindBuffer(GL_ARRAY_BUFFER, g.cubeVbo);
-    glBufferData(GL_ARRAY_BUFFER, g.cubeV.n * (GLsizeiptr)sizeof(float), g.cubeV.d, GL_STATIC_DRAW);
+    glGenBuffers(1, &g.primVbo);
+    glBindBuffer(GL_ARRAY_BUFFER, g.primVbo);
+    glBufferData(GL_ARRAY_BUFFER, nf * (GLsizeiptr)sizeof(float), pv, GL_STATIC_DRAW);
 
-    glGenBuffers(1, &g.cubeIbo);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.cubeIbo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, g.cubeI.n * (GLsizeiptr)sizeof(uint16_t), g.cubeI.d, GL_STATIC_DRAW);
+    glGenBuffers(1, &g.lineVbo);
+    glBindBuffer(GL_ARRAY_BUFFER, g.lineVbo);
+    glBufferData(GL_ARRAY_BUFFER, nl * (GLsizeiptr)sizeof(float), pl, GL_STATIC_DRAW);
+
+    glGenBuffers(1, &g.primIbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.primIbo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, ni * (GLsizeiptr)sizeof(uint16_t), pi, GL_STATIC_DRAW);
 
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
@@ -207,17 +192,18 @@ int viewport_init(void) {
 
 void viewport_shutdown(void) {
     if (g.gridVbo) glDeleteBuffers(1, &g.gridVbo);
-    if (g.cubeVbo) glDeleteBuffers(1, &g.cubeVbo);
-    if (g.cubeIbo) glDeleteBuffers(1, &g.cubeIbo);
+    if (g.primVbo) glDeleteBuffers(1, &g.primVbo);
+    if (g.lineVbo) glDeleteBuffers(1, &g.lineVbo);
+    if (g.primIbo) glDeleteBuffers(1, &g.primIbo);
     if (g.gridProg) glDeleteProgram(g.gridProg);
     if (g.meshProg) glDeleteProgram(g.meshProg);
-    free(g.cubeV.d);
-    free(g.cubeI.d);
+    if (g.lineProg) glDeleteProgram(g.lineProg);
     free(g.gridV.d);
     memset(&g, 0, sizeof g);
+    prim_free();
 }
 
-void viewport_render(const OrbitCam *cam, int w, int h, int show_grid) {
+void viewport_render(const OrbitCam *cam, int w, int h, int show_grid, const MapScene *sc) {
     if (w < 1 || h < 1) return;
     glViewport(0, 0, w, h);
     glDisable(GL_SCISSOR_TEST);
@@ -244,25 +230,67 @@ void viewport_render(const OrbitCam *cam, int w, int h, int show_grid) {
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 24, (const void *)0);
         glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 24, (const void *)12);
         glDrawArrays(GL_LINES, 0, g.gridVerts);
+        glDisableVertexAttribArray(1);
     }
 
-    glUseProgram(g.meshProg);
-    glUniformMatrix4fv(g.meshMVP, 1, GL_FALSE, vp.m);
-    glUniform3f(g.meshLight, 0.35f, -0.55f, 0.76f);
-    glEnable(GL_CULL_FACE);
-    glCullFace(GL_BACK);
-    glFrontFace(GL_CCW);
-    glBindBuffer(GL_ARRAY_BUFFER, g.cubeVbo);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.cubeIbo);
-    glEnableVertexAttribArray(0);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 24, (const void *)0);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 24, (const void *)12);
-    glDrawElements(GL_TRIANGLES, g.cubeIdx, GL_UNSIGNED_SHORT, (const void *)0);
+    if (sc && sc->n > 0) {
+        /* solid blocks */
+        glUseProgram(g.meshProg);
+        glUniform3f(g.meshLight, 0.35f, -0.55f, 0.76f);
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        glFrontFace(GL_CCW);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.0f, 1.0f);
+        glBindBuffer(GL_ARRAY_BUFFER, g.primVbo);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.primIbo);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 24, (const void *)0);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 24, (const void *)12);
+        for (int i = 0; i < sc->n; i++) {
+            const MapBlock *b = &sc->d[i];
+            float m[16], nr[9];
+            block_matrix(b, m, nr);
+            mat4 model;
+            memcpy(model.m, m, sizeof model.m);
+            mat4 mvp = mat4_mul(vp, model);
+            glUniformMatrix4fv(g.meshMVP, 1, GL_FALSE, mvp.m);
+            glUniformMatrix3fv(g.meshNrm, 1, GL_FALSE, nr);
+            glUniform3fv(g.meshCol, 1, b->color);
+            int first, count;
+            prim_tri_range(b->type, &first, &count);
+            glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT,
+                           (const void *)(uintptr_t)((size_t)first * sizeof(uint16_t)));
+        }
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glDisable(GL_CULL_FACE);
+        glDisableVertexAttribArray(1);
+
+        /* selected wireframe outline */
+        glUseProgram(g.lineProg);
+        glLineWidth(2.0f);
+        glUniform3f(g.lineCol, 1.0f, 0.85f, 0.10f);
+        glBindBuffer(GL_ARRAY_BUFFER, g.lineVbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, (const void *)0);
+        for (int i = 0; i < sc->n; i++) {
+            const MapBlock *b = &sc->d[i];
+            if (!b->selected) continue;
+            float m[16];
+            block_matrix(b, m, NULL);
+            mat4 model;
+            memcpy(model.m, m, sizeof model.m);
+            mat4 mvp = mat4_mul(vp, model);
+            glUniformMatrix4fv(g.lineMVP, 1, GL_FALSE, mvp.m);
+            int first, count;
+            prim_line_range(b->type, &first, &count);
+            glDrawArrays(GL_LINES, first, count);
+        }
+    }
 
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
-    glDisable(GL_CULL_FACE);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 }
