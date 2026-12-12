@@ -1,0 +1,62 @@
+plugins {
+    id 'com.android.application'
+}
+
+def sdlDir = rootProject.file('third_party/SDL2')
+
+android {
+    namespace 'com.lowpoly.mesh'
+    compileSdk 34
+    ndkVersion '25.1.8937393'
+
+    defaultConfig {
+        applicationId 'com.lowpoly.mesh'
+        minSdk 23
+        targetSdk 34
+        versionCode 1
+        versionName '0.1'
+        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_STL=c++_static', '-DANDROID_ARM_NEON=TRUE', '-DCMAKE_BUILD_TYPE=Release'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.debug
+            ndk { debugSymbolLevel 'NONE' }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
+    packaging {
+        jniLibs { useLegacyPackaging = true }
+    }
+
+    sourceSets {
+        main {
+            java.srcDirs += new File(sdlDir, 'android-project/app/src/main/java')
+        }
+    }
+}
+
+tasks.register('fetchSDL', Exec) {
+    onlyIf { !new File(sdlDir, 'android-project').exists() }
+    commandLine 'git', 'clone', '--depth', '1', '--branch', 'release-2.30.9',
+            'https://github.com/libsdl-org/SDL.git', sdlDir.absolutePath
+}
+
+tasks.configureEach { t ->
+    if (t.name == 'preBuild' || t.name.startsWith('configureCMake')) {
+        t.dependsOn 'fetchSDL'
+    }
+}
