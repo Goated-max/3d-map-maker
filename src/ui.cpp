@@ -146,7 +146,8 @@ void ui_frame(UiState *st, const OrbitCam *cam) {
         if (cbtn(kAxisLbl[a], bs, st->axis == a)) st->axis = (st->axis == a) ? AXIS_FREE : a;
         if (a == 1 || a == 3) ImGui::SameLine();
     }
-    if (a_free_dummy_guard: 0) {}
+    ImGui::SameLine();
+    if (ImGui::Button("Free", bs)) st->axis = AXIS_FREE;
     grab_rect(s_pl0, s_pl1);
     ImGui::End();
 
