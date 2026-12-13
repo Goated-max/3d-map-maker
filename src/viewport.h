@@ -8,7 +8,9 @@ extern "C" {
 
 int  viewport_init(void);
 void viewport_shutdown(void);
-void viewport_render(const OrbitCam *cam, int w, int h, int show_grid, const MapScene *scene);
+void viewport_set_dp(float dp);
+void viewport_render(const OrbitCam *cam, int w, int h, int show_grid,
+                     const MapScene *scene, int edit_block);
 
 #ifdef __cplusplus
 }
