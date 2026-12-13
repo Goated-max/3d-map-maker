@@ -82,6 +82,11 @@ int sel_pick(const MapScene *s, vec3 o, vec3 d, float *t_out) {
         float R[9];
         block_rot(b, R);
         vec3 lo = to_local(b, R, o, 1), ld = to_local(b, R, d, 0);
+        if (b->mesh >= 0 && b->mesh < s->nm) {
+            float t;
+            if (emesh_ray_local(&s->m[b->mesh], lo, ld, &t) && t < bt) { bt = t; best = i; }
+            continue;
+        }
         if (!ray_box(lo, ld)) continue;
         int first, count;
         prim_tri_range(b->type, &first, &count);
