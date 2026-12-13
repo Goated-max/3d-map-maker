@@ -219,7 +219,81 @@ void viewport_shutdown(void) {
     prim_free();
 }
 
-void viewport_render(const OrbitCam *cam, int w, int h, int show_grid, const MapScene *sc) {
+void viewport_set_dp(float dp) { g.dp = dp; }
+
+static void model_mvp(const mat4 *vp, const MapBlock *b, mat4 *mvp, float nr[9]) {
+    float m[16];
+    mat4 model;
+    block_matrix(b, m, nr);
+    memcpy(model.m, m, sizeof model.m);
+    *mvp = mat4_mul(*vp, model);
+}
+
+/* filter: -1 all faces, 0 unselected only, 1 selected only. Output: pos3+nrm3 per vertex */
+static void build_tris(const EditableMesh *m, int filter) {
+    g.tmp.n = 0;
+    for (int f = 0; f < m->nf; f++) {
+        if (filter >= 0 && (m->fs[f] != 0) != filter) continue;
+        const int *fv = m->f + f * 4;
+        int n = fv[3] < 0 ? 3 : 4;
+        const float *a = m->v + fv[0] * 3;
+        for (int k = 1; k + 1 < n; k++) {
+            const float *b = m->v + fv[k] * 3, *c = m->v + fv[k + 1] * 3;
+            float u[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+            float w[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+            float nn[3] = { u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0] };
+            float l = sqrtf(nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]);
+            if (l > 1e-12f) { nn[0] /= l; nn[1] /= l; nn[2] /= l; }
+            float vt[18] = { a[0], a[1], a[2], nn[0], nn[1], nn[2],
+                             b[0], b[1], b[2], nn[0], nn[1], nn[2],
+                             c[0], c[1], c[2], nn[0], nn[1], nn[2] };
+            farr_push(&g.tmp, vt, 18);
+        }
+    }
+}
+
+/* filter: -1 all, 0 unselected, 1 selected (both endpoints selected) */
+static void build_edges(const EditableMesh *m, int filter) {
+    g.tmp.n = 0;
+    for (int e = 0; e < m->ne; e++) {
+        int a = m->e[e * 2], b = m->e[e * 2 + 1];
+        int sel = m->vs[a] && m->vs[b];
+        if (filter >= 0 && sel != filter) continue;
+        farr_push(&g.tmp, m->v + a * 3, 3);
+        farr_push(&g.tmp, m->v + b * 3, 3);
+    }
+}
+
+static void build_points(const EditableMesh *m, int filter) {
+    g.tmp.n = 0;
+    for (int i = 0; i < m->nv; i++) {
+        if (filter >= 0 && (m->vs[i] != 0) != filter) continue;
+        farr_push(&g.tmp, m->v + i * 3, 3);
+    }
+}
+
+static void draw_tmp_tris(void) {
+    int n = g.tmp.n / 6;
+    if (n < 3) return;
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 24, g.tmp.d);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 24, g.tmp.d + 3);
+    glDrawArrays(GL_TRIANGLES, 0, n);
+}
+
+static void draw_tmp_pos(GLenum mode, int min_n) {
+    int n = g.tmp.n / 3;
+    if (n < min_n) return;
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, g.tmp.d);
+    glDrawArrays(mode, 0, n);
+}
+
+static const EditableMesh *block_mesh(const MapScene *sc, const MapBlock *b) {
+    if (b->mesh >= 0 && b->mesh < sc->nm && sc->m[b->mesh].v) return &sc->m[b->mesh];
+    return NULL;
+}
+
+void viewport_render(const OrbitCam *cam, int w, int h, int show_grid,
+                     const MapScene *sc, int edit_block) {
     if (w < 1 || h < 1) return;
     glViewport(0, 0, w, h);
     glDisable(GL_SCISSOR_TEST);
@@ -250,7 +324,9 @@ void viewport_render(const OrbitCam *cam, int w, int h, int show_grid, const Map
     }
 
     if (sc && sc->n > 0) {
-        /* solid blocks */
+        const float dp = g.dp > 0.0f ? g.dp : 1.0f;
+
+        /* ---- solid blocks ---- */
         glUseProgram(g.meshProg);
         glUniform3f(g.meshLight, 0.35f, -0.55f, 0.76f);
         glEnable(GL_CULL_FACE);
@@ -258,50 +334,107 @@ void viewport_render(const OrbitCam *cam, int w, int h, int show_grid, const Map
         glFrontFace(GL_CCW);
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(1.0f, 1.0f);
-        glBindBuffer(GL_ARRAY_BUFFER, g.primVbo);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.primIbo);
         glEnableVertexAttribArray(0);
         glEnableVertexAttribArray(1);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 24, (const void *)0);
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 24, (const void *)12);
         for (int i = 0; i < sc->n; i++) {
             const MapBlock *b = &sc->d[i];
-            float m[16], nr[9];
-            block_matrix(b, m, nr);
-            mat4 model;
-            memcpy(model.m, m, sizeof model.m);
-            mat4 mvp = mat4_mul(vp, model);
+            float nr[9];
+            mat4 mvp;
+            model_mvp(&vp, b, &mvp, nr);
             glUniformMatrix4fv(g.meshMVP, 1, GL_FALSE, mvp.m);
             glUniformMatrix3fv(g.meshNrm, 1, GL_FALSE, nr);
-            glUniform3fv(g.meshCol, 1, b->color);
-            int first, count;
-            prim_tri_range(b->type, &first, &count);
-            glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT,
-                           (const void *)(uintptr_t)((size_t)first * sizeof(uint16_t)));
+            const EditableMesh *em = block_mesh(sc, b);
+            if (em) {
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+                if (i == edit_block) {
+                    glDisable(GL_CULL_FACE);
+                    build_tris(em, 0);
+                    glUniform3fv(g.meshCol, 1, b->color);
+                    draw_tmp_tris();
+                    build_tris(em, 1);
+                    glUniform3f(g.meshCol, 1.0f, 0.55f, 0.15f);
+                    draw_tmp_tris();
+                    glEnable(GL_CULL_FACE);
+                } else {
+                    build_tris(em, -1);
+                    glUniform3fv(g.meshCol, 1, b->color);
+                    draw_tmp_tris();
+                }
+            } else {
+                glBindBuffer(GL_ARRAY_BUFFER, g.primVbo);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.primIbo);
+                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 24, (const void *)0);
+                glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 24, (const void *)12);
+                glUniform3fv(g.meshCol, 1, b->color);
+                int first, count;
+                prim_tri_range(b->type, &first, &count);
+                glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT,
+                               (const void *)(uintptr_t)((size_t)first * sizeof(uint16_t)));
+            }
         }
         glDisable(GL_POLYGON_OFFSET_FILL);
         glDisable(GL_CULL_FACE);
         glDisableVertexAttribArray(1);
 
-        /* selected wireframe outline */
+        /* ---- outlines: selected blocks + edit-mode edges ---- */
         glUseProgram(g.lineProg);
-        glLineWidth(2.0f);
-        glUniform3f(g.lineCol, 1.0f, 0.85f, 0.10f);
-        glBindBuffer(GL_ARRAY_BUFFER, g.lineVbo);
         glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, (const void *)0);
         for (int i = 0; i < sc->n; i++) {
             const MapBlock *b = &sc->d[i];
-            if (!b->selected) continue;
-            float m[16];
-            block_matrix(b, m, NULL);
-            mat4 model;
-            memcpy(model.m, m, sizeof model.m);
-            mat4 mvp = mat4_mul(vp, model);
+            int editing = (i == edit_block);
+            if (!b->selected && !editing) continue;
+            mat4 mvp;
+            model_mvp(&vp, b, &mvp, NULL);
             glUniformMatrix4fv(g.lineMVP, 1, GL_FALSE, mvp.m);
-            int first, count;
-            prim_line_range(b->type, &first, &count);
-            glDrawArrays(GL_LINES, first, count);
+            const EditableMesh *em = block_mesh(sc, b);
+            if (em) {
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+                if (editing) {
+                    glLineWidth(1.0f);
+                    build_edges(em, 0);
+                    glUniform3f(g.lineCol, 0.06f, 0.06f, 0.08f);
+                    draw_tmp_pos(GL_LINES, 2);
+                    glLineWidth(3.0f);
+                    build_edges(em, 1);
+                    glUniform3f(g.lineCol, 1.0f, 0.85f, 0.10f);
+                    draw_tmp_pos(GL_LINES, 2);
+                } else {
+                    glLineWidth(2.0f);
+                    build_edges(em, -1);
+                    glUniform3f(g.lineCol, 1.0f, 0.85f, 0.10f);
+                    draw_tmp_pos(GL_LINES, 2);
+                }
+            } else {
+                glBindBuffer(GL_ARRAY_BUFFER, g.lineVbo);
+                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, (const void *)0);
+                glLineWidth(2.0f);
+                glUniform3f(g.lineCol, 1.0f, 0.85f, 0.10f);
+                int first, count;
+                prim_line_range(b->type, &first, &count);
+                glDrawArrays(GL_LINES, first, count);
+            }
+        }
+
+        /* ---- edit-mode vertex dots ---- */
+        if (edit_block >= 0 && edit_block < sc->n) {
+            const MapBlock *b = &sc->d[edit_block];
+            const EditableMesh *em = block_mesh(sc, b);
+            if (em) {
+                mat4 mvp;
+                model_mvp(&vp, b, &mvp, NULL);
+                glUseProgram(g.pointProg);
+                glUniformMatrix4fv(g.pointMVP, 1, GL_FALSE, mvp.m);
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+                glEnableVertexAttribArray(0);
+                build_points(em, 0);
+                glUniform1f(g.pointSize, 7.0f * dp);
+                glUniform3f(g.pointCol, 0.05f, 0.05f, 0.07f);
+                draw_tmp_pos(GL_POINTS, 1);
+                build_points(em, 1);
+                glUniform1f(g.pointSize, 11.0f * dp);
+                glUniform3f(g.pointCol, 1.0f, 0.60f, 0.10f);
+                draw_tmp_pos(GL_POINTS, 1);
+            }
         }
     }
 
