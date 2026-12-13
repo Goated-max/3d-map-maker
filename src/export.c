@@ -213,51 +213,74 @@ static int write_stl(const Soup *s, Buf *b) {
     return 1;
 }
 
-/* ---------------- binary glTF 2.0 ---------------- */
+/* ---------------- binary glTF 2.0 (root node -> child node + mesh per block, indexed) ---------------- */
 static int write_glb(const Soup *s, Buf *out) {
     Buf js = { 0 };
-    uint32_t L = (uint32_t)(s->p.n * 4);
-    int ok = 0;
-    do {
-        if (!buf_fmt(&js, "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Mesh\"},\"scene\":0,"
-                          "\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"name\":\"Map\"}],"
-                          "\"meshes\":[{\"name\":\"Map\",\"primitives\":[")) break;
-        int bad = 0;
-        for (int i = 0; i < s->no && !bad; i++)
-            bad = !buf_fmt(&js, "%s{\"attributes\":{\"POSITION\":%d,\"NORMAL\":%d},\"material\":%d,\"mode\":4}",
-                           i ? "," : "", 2 * i, 2 * i + 1, s->o[i].mat);
-        if (bad || !buf_fmt(&js, "]}],\"materials\":[")) break;
-        for (int m = 0; m < s->nmat && !bad; m++)
-            bad = !buf_fmt(&js, "%s{\"name\":\"Mat_%d\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[%.4f,%.4f,%.4f,1],"
-                                "\"metallicFactor\":0,\"roughnessFactor\":0.9}}",
-                           m ? "," : "", m, s->mat[m][0], s->mat[m][1], s->mat[m][2]);
-        if (bad || !buf_fmt(&js, "],\"accessors\":[")) break;
-        for (int i = 0; i < s->no && !bad; i++) {
-            const Obj *o = &s->o[i];
-            bad = !buf_fmt(&js, "%s{\"bufferView\":0,\"byteOffset\":%u,\"componentType\":5126,\"count\":%d,\"type\":\"VEC3\","
-                                "\"min\":[%.5f,%.5f,%.5f],\"max\":[%.5f,%.5f,%.5f]},"
-                                "{\"bufferView\":1,\"byteOffset\":%u,\"componentType\":5126,\"count\":%d,\"type\":\"VEC3\"}",
-                           i ? "," : "", (unsigned)(o->first * 12), o->count,
-                           o->mn[0], o->mn[1], o->mn[2], o->mx[0], o->mx[1], o->mx[2],
-                           (unsigned)(o->first * 12), o->count);
-        }
-        if (bad || !buf_fmt(&js, "],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":%u,\"target\":34962},"
-                                 "{\"buffer\":0,\"byteOffset\":%u,\"byteLength\":%u,\"target\":34962}],"
-                                 "\"buffers\":[{\"byteLength\":%u}]}", L, L, L, 2 * L)) break;
-        while (js.n % 4) if (!buf_put(&js, " ", 1)) { bad = 1; break; }
-        if (bad) break;
-        ok = 1;
-    } while (0);
-    if (!ok) { free(js.d); return 0; }
+    const int no = s->no;
+    uint32_t bin = 0;
+    for (int i = 0; i < no; i++) bin += (uint32_t)s->o[i].count * 28u;
+    int bad = 0;
 
-    uint32_t total = 12 + 8 + (uint32_t)js.n + 8 + 2 * L;
-    ok = put_u32(out, 0x46546C67) && put_u32(out, 2) && put_u32(out, total) &&
-         put_u32(out, (uint32_t)js.n) && put_u32(out, 0x4E4F534A) && buf_put(out, js.d, js.n) &&
-         put_u32(out, 2 * L) && put_u32(out, 0x004E4942);
+    bad = !buf_fmt(&js, "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Mesh\"},\"scene\":0,"
+                        "\"scenes\":[{\"name\":\"Map\",\"nodes\":[0]}],"
+                        "\"nodes\":[{\"name\":\"Map\",\"children\":[");
+    for (int i = 0; i < no && !bad; i++) bad = !buf_fmt(&js, i ? ",%d" : "%d", i + 1);
+    bad = bad || !buf_fmt(&js, "]}");
+    for (int i = 0; i < no && !bad; i++)
+        bad = !buf_fmt(&js, ",{\"name\":\"%s\",\"mesh\":%d}", s->o[i].name, i);
+
+    bad = bad || !buf_fmt(&js, "],\"meshes\":[");
+    for (int i = 0; i < no && !bad; i++)
+        bad = !buf_fmt(&js, "%s{\"name\":\"%s\",\"primitives\":[{\"attributes\":{\"POSITION\":%d,\"NORMAL\":%d},"
+                            "\"indices\":%d,\"material\":%d,\"mode\":4}]}",
+                       i ? "," : "", s->o[i].name, 3 * i, 3 * i + 1, 3 * i + 2, s->o[i].mat);
+
+    bad = bad || !buf_fmt(&js, "],\"materials\":[");
+    for (int m = 0; m < s->nmat && !bad; m++)
+        bad = !buf_fmt(&js, "%s{\"name\":\"Mat_%d\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[%.4f,%.4f,%.4f,1],"
+                            "\"metallicFactor\":0,\"roughnessFactor\":0.9}}",
+                       m ? "," : "", m, s->mat[m][0], s->mat[m][1], s->mat[m][2]);
+
+    bad = bad || !buf_fmt(&js, "],\"accessors\":[");
+    for (int i = 0; i < no && !bad; i++) {
+        const Obj *o = &s->o[i];
+        uint32_t n = (uint32_t)o->count;
+        bad = !buf_fmt(&js, "%s{\"bufferView\":%d,\"componentType\":5126,\"count\":%u,\"type\":\"VEC3\","
+                            "\"min\":[%.5f,%.5f,%.5f],\"max\":[%.5f,%.5f,%.5f]},"
+                            "{\"bufferView\":%d,\"componentType\":5126,\"count\":%u,\"type\":\"VEC3\"},"
+                            "{\"bufferView\":%d,\"componentType\":5125,\"count\":%u,\"type\":\"SCALAR\"}",
+                       i ? "," : "", 3 * i, n, o->mn[0], o->mn[1], o->mn[2], o->mx[0], o->mx[1], o->mx[2],
+                       3 * i + 1, n, 3 * i + 2, n);
+    }
+
+    bad = bad || !buf_fmt(&js, "],\"bufferViews\":[");
+    uint32_t off = 0;
+    for (int i = 0; i < no && !bad; i++) {
+        uint32_t n = (uint32_t)s->o[i].count;
+        bad = !buf_fmt(&js, "%s{\"buffer\":0,\"byteOffset\":%u,\"byteLength\":%u,\"byteStride\":12,\"target\":34962},"
+                            "{\"buffer\":0,\"byteOffset\":%u,\"byteLength\":%u,\"byteStride\":12,\"target\":34962},"
+                            "{\"buffer\":0,\"byteOffset\":%u,\"byteLength\":%u,\"target\":34963}",
+                       i ? "," : "", off, n * 12u, off + n * 12u, n * 12u, off + n * 24u, n * 4u);
+        off += n * 28u;
+    }
+    bad = bad || !buf_fmt(&js, "],\"buffers\":[{\"byteLength\":%u}]}", bin);
+    while (!bad && (js.n % 4)) bad = !buf_put(&js, " ", 1);
+    if (bad) { free(js.d); return 0; }
+
+    uint32_t total = 12u + 8u + (uint32_t)js.n + 8u + bin;
+    int ok = put_u32(out, 0x46546C67) && put_u32(out, 2) && put_u32(out, total) &&
+             put_u32(out, (uint32_t)js.n) && put_u32(out, 0x4E4F534A) && buf_put(out, js.d, js.n) &&
+             put_u32(out, bin) && put_u32(out, 0x004E4942);
     free(js.d);
     if (!ok) return 0;
-    for (int i = 0; i < s->p.n; i++) CK(put_f32(out, s->p.d[i]));
-    for (int i = 0; i < s->n.n; i++) CK(put_f32(out, s->n.d[i]));
+
+    for (int i = 0; i < no; i++) {
+        const Obj *o = &s->o[i];
+        const float *p = s->p.d + o->first * 3, *nn = s->n.d + o->first * 3;
+        for (int k = 0; k < o->count * 3; k++) CK(put_f32(out, p[k]));
+        for (int k = 0; k < o->count * 3; k++) CK(put_f32(out, nn[k]));
+        for (int k = 0; k < o->count; k++) CK(put_u32(out, (uint32_t)k));
+    }
     return 1;
 }
 
