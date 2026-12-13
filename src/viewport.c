@@ -75,6 +75,13 @@ static const char *LINE_FS =
     "uniform vec3 uColor;\n"
     "void main(){ gl_FragColor = vec4(uColor, 1.0); }\n";
 
+static const char *POINT_VS =
+    "#version 100\n"
+    "attribute vec3 aPos;\n"
+    "uniform mat4 uMVP;\n"
+    "uniform float uSize;\n"
+    "void main(){ gl_Position = uMVP * vec4(aPos, 1.0); gl_PointSize = uSize; }\n";
+
 static GLuint compile(GLenum type, const char *src) {
     GLuint s = glCreateShader(type);
     glShaderSource(s, 1, &src, NULL);
@@ -117,8 +124,11 @@ static GLuint make_prog(const char *vs, const char *fs, const char *a1) {
 
 /* ---- state ---- */
 static struct {
-    GLuint gridProg, meshProg, lineProg;
+    GLuint gridProg, meshProg, lineProg, pointProg;
     GLint gridMVP, meshMVP, meshNrm, meshLight, meshCol, lineMVP, lineCol;
+    GLint pointMVP, pointCol, pointSize;
+    float dp;
+    FArr tmp; /* per-frame scratch for edited meshes */
     GLuint gridVbo, primVbo, primIbo, lineVbo;
     int gridVerts;
     FArr gridV; /* 6 floats/vertex: pos, color */
@@ -151,7 +161,11 @@ int viewport_init(void) {
     g.gridProg = make_prog(GRID_VS, GRID_FS, "aCol");
     g.meshProg = make_prog(MESH_VS, MESH_FS, "aNrm");
     g.lineProg = make_prog(LINE_VS, LINE_FS, NULL);
-    if (!g.gridProg || !g.meshProg || !g.lineProg) return 0;
+    g.pointProg = make_prog(POINT_VS, LINE_FS, NULL);
+    if (!g.gridProg || !g.meshProg || !g.lineProg || !g.pointProg) return 0;
+    g.pointMVP  = glGetUniformLocation(g.pointProg, "uMVP");
+    g.pointCol  = glGetUniformLocation(g.pointProg, "uColor");
+    g.pointSize = glGetUniformLocation(g.pointProg, "uSize");
     g.gridMVP   = glGetUniformLocation(g.gridProg, "uMVP");
     g.meshMVP   = glGetUniformLocation(g.meshProg, "uMVP");
     g.meshNrm   = glGetUniformLocation(g.meshProg, "uNrm");
@@ -198,6 +212,8 @@ void viewport_shutdown(void) {
     if (g.gridProg) glDeleteProgram(g.gridProg);
     if (g.meshProg) glDeleteProgram(g.meshProg);
     if (g.lineProg) glDeleteProgram(g.lineProg);
+    if (g.pointProg) glDeleteProgram(g.pointProg);
+    free(g.tmp.d);
     free(g.gridV.d);
     memset(&g, 0, sizeof g);
     prim_free();
