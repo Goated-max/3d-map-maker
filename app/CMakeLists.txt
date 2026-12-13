@@ -59,6 +59,8 @@ set(SRC ${REPO_ROOT}/src)
 add_library(main SHARED
   ${SRC}/math3d.c
   ${SRC}/map_scene.c
+  ${SRC}/mesh_edit.c
+  ${SRC}/export.c
   ${SRC}/select.c
   ${SRC}/viewport.c
   ${SRC}/ui.cpp
