@@ -1,6 +1,7 @@
 #ifndef MAP_SCENE_H
 #define MAP_SCENE_H
 #include <stdint.h>
+#include "mesh_edit.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -12,9 +13,13 @@ typedef struct {
     int   type;
     float pos[3], rot[3], scale[3], color[3];
     int   selected;
+    int   mesh; /* index into MapScene.m, -1 = built-in primitive */
 } MapBlock;
 
-typedef struct { MapBlock *d; int n, cap; } MapScene;
+typedef struct {
+    MapBlock *d; int n, cap;
+    EditableMesh *m; int nm, capm; /* edited meshes; slot is free when m[i].v == NULL */
+} MapScene;
 
 void        scene_init(MapScene *s);
 void        scene_free(MapScene *s);
@@ -25,6 +30,8 @@ void        scene_select_only(MapScene *s, int idx); /* idx<0 clears */
 int         scene_selected(const MapScene *s);       /* first selected or -1 */
 int         scene_export_obj(const MapScene *s, const char *path); /* blocks written or -1 */
 const char *block_type_name(int type);
+int         scene_make_editable(MapScene *s, int idx); /* returns mesh index or -1 */
+void        block_xf(const MapBlock *b, Xf *x);
 
 /* R row-major 3x3; model column-major 4x4; nrm column-major 3x3 (R*S^-1). Either out may be NULL. */
 void block_rot(const MapBlock *b, float R[9]);
