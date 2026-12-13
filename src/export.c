@@ -446,7 +446,8 @@ int export_scene(const MapScene *sc, const char *name, int fmt, char *msg, int c
     }
     free(out.d); free(mtl.d);
     if (r == 2) {
-        snprintf(msg, (size_t)cap, fmt == EXP_OBJ ? "Choose where to save %s and %s.mtl" : "Choose where to save %s", fname, base);
+        if (fmt == EXP_OBJ) snprintf(msg, (size_t)cap, "Choose where to save %s and %s.mtl", fname, base);
+        else snprintf(msg, (size_t)cap, "Choose where to save %s", fname);
     } else if (r == 1) {
         snprintf(msg, (size_t)cap, "Saved %s", path);
     } else {
