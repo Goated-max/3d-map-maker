@@ -1,5 +1,77 @@
 package com.lowpoly.mesh;
 
+import android.content.Intent;
+import android.net.Uri;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.ArrayDeque;
 import org.libsdl.app.SDLActivity;
 
-public class MainActivity extends SDLActivity {}
+public class MainActivity extends SDLActivity {
+    private static final int RC_SAVE = 7301;
+
+    private static final class Req { String name, mime, path; }
+
+    private final ArrayDeque<Req> queue = new ArrayDeque<>();
+    private Req current;
+
+    public static native void nativeSaveResult(boolean ok, String name);
+
+    /* called from native (export.c) */
+    public void requestSave(String name, String mime, String path) {
+        final Req r = new Req();
+        r.name = name; r.mime = mime; r.path = path;
+        runOnUiThread(new Runnable() {
+            @Override public void run() { queue.add(r); pump(); }
+        });
+    }
+
+    private void pump() {
+        if (current != null) return;
+        current = queue.poll();
+        if (current == null) return;
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(current.mime);
+        i.putExtra(Intent.EXTRA_TITLE, current.name);
+        try {
+            startActivityForResult(i, RC_SAVE);
+        } catch (Exception e) {
+            finishCurrent(false, current.name);
+        }
+    }
+
+    private void finishCurrent(boolean ok, String shown) {
+        Req r = current;
+        current = null;
+        if (r != null) new File(r.path).delete();
+        nativeSaveResult(ok, shown);
+        pump();
+    }
+
+    @Override
+    public void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != RC_SAVE || current == null) return;
+        boolean ok = false;
+        String shown = current.name;
+        if (res == RESULT_OK && data != null && data.getData() != null) {
+            Uri u = data.getData();
+            try (InputStream in = new FileInputStream(current.path);
+                 OutputStream out = getContentResolver().openOutputStream(u, "wt")) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                out.flush();
+                ok = true;
+                String seg = u.getLastPathSegment();
+                if (seg != null) shown = seg;
+            } catch (Exception e) {
+                ok = false;
+            }
+        }
+        finishCurrent(ok, shown);
+    }
+                  }
