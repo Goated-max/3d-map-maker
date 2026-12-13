@@ -51,7 +51,43 @@ static const float kDefColor[BLK_COUNT][3] = {
 const char *block_type_name(int t) { return (t >= 0 && t < BLK_COUNT) ? kNames[t] : "?"; }
 
 void scene_init(MapScene *s) { memset(s, 0, sizeof *s); }
-void scene_free(MapScene *s) { free(s->d); memset(s, 0, sizeof *s); }
+void scene_free(MapScene *s) {
+    for (int i = 0; i < s->nm; i++) emesh_free(&s->m[i]);
+    free(s->m);
+    free(s->d);
+    memset(s, 0, sizeof *s);
+}
+
+static int mesh_slot(MapScene *s) {
+    for (int i = 0; i < s->nm; i++) if (!s->m[i].v) return i;
+    if (s->nm >= s->capm) {
+        int nc = s->capm ? s->capm * 2 : 8;
+        EditableMesh *p = (EditableMesh *)realloc(s->m, (size_t)nc * sizeof(EditableMesh));
+        if (!p) return -1;
+        s->m = p; s->capm = nc;
+    }
+    emesh_init(&s->m[s->nm]);
+    return s->nm++;
+}
+
+int scene_make_editable(MapScene *s, int idx) {
+    if (idx < 0 || idx >= s->n) return -1;
+    MapBlock *b = &s->d[idx];
+    if (b->mesh >= 0) return b->mesh;
+    int mi = mesh_slot(s);
+    if (mi < 0) return -1;
+    if (!emesh_from_type(&s->m[mi], b->type)) { emesh_free(&s->m[mi]); return -1; }
+    b->mesh = mi;
+    return mi;
+}
+
+void block_xf(const MapBlock *b, Xf *x) {
+    block_rot(b, x->R);
+    for (int i = 0; i < 3; i++) {
+        x->s[i] = fmaxf(b->scale[i], 0.01f);
+        x->t[i] = b->pos[i];
+    }
+}
 
 static int scene_grow(MapScene *s) {
     if (s->n < s->cap) return 1;
@@ -68,6 +104,7 @@ int scene_add(MapScene *s, int type, float x, float y, float z) {
     MapBlock *b = &s->d[s->n];
     memset(b, 0, sizeof *b);
     b->type = type;
+    b->mesh = -1;
     b->pos[0] = x; b->pos[1] = y; b->pos[2] = z;
     memcpy(b->scale, kDefScale[type], sizeof b->scale);
     memcpy(b->color, kDefColor[type], sizeof b->color);
@@ -76,13 +113,21 @@ int scene_add(MapScene *s, int type, float x, float y, float z) {
 
 int scene_duplicate(MapScene *s, int idx) {
     if (idx < 0 || idx >= s->n || !scene_grow(s)) return -1;
-    s->d[s->n] = s->d[idx];
-    s->d[s->n].selected = 0;
+    MapBlock nb = s->d[idx];
+    nb.selected = 0;
+    if (nb.mesh >= 0) {
+        int mi = mesh_slot(s);
+        if (mi < 0) return -1;
+        if (!emesh_copy(&s->m[mi], &s->m[nb.mesh])) return -1;
+        nb.mesh = mi;
+    }
+    s->d[s->n] = nb;
     return s->n++;
 }
 
 void scene_remove(MapScene *s, int idx) {
     if (idx < 0 || idx >= s->n) return;
+    if (s->d[idx].mesh >= 0) emesh_free(&s->m[s->d[idx].mesh]);
     memmove(&s->d[idx], &s->d[idx + 1], (size_t)(s->n - idx - 1) * sizeof(MapBlock));
     s->n--;
 }
