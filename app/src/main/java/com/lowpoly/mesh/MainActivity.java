@@ -1,7 +1,10 @@
 package com.lowpoly.mesh;
 
 import android.content.Intent;
+import android.database.Cursor;
 import android.net.Uri;
+import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
@@ -51,6 +54,26 @@ public class MainActivity extends SDLActivity {
         pump();
     }
 
+    /* Some pickers append ".bin" to octet-stream files; rename back to the wanted name. */
+    private String fixName(Uri u, String want) {
+        String shown = want;
+        try (Cursor c = getContentResolver().query(u, new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String got = c.getString(0);
+                if (got != null) {
+                    shown = got;
+                    if (got.equals(want + ".bin")) {
+                        Uri r = DocumentsContract.renameDocument(getContentResolver(), u, want);
+                        if (r != null) shown = want;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            /* keep the name as reported */
+        }
+        return shown;
+    }
+
     @Override
     public void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
@@ -66,12 +89,11 @@ public class MainActivity extends SDLActivity {
                 while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                 out.flush();
                 ok = true;
-                String seg = u.getLastPathSegment();
-                if (seg != null) shown = seg;
             } catch (Exception e) {
                 ok = false;
             }
+            if (ok) shown = fixName(u, current.name);
         }
         finishCurrent(ok, shown);
     }
-                  }
+}
