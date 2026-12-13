@@ -1,17 +1,24 @@
 #include "ui.h"
 #include "map_scene.h"
+#include "export.h"
 #include "imgui.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl3.h"
 #include <stdio.h>
+#include <string.h>
 
-static float s_dp = 1.0f;
+static float  s_dp = 1.0f;
+static bool   s_modal = false;
 static ImVec2 s_tb0, s_tb1, s_sb0, s_sb1, s_pl0, s_pl1, s_mn0, s_mn1;
+static char   s_toast[320];
+static Uint32 s_toast_t = 0;
+static int    s_col = 0;
 
 static const float kSnap[3] = { 0.25f, 0.5f, 1.0f };
 static const char *kSnapLbl[3] = { "0.25m", "0.5m", "1.0m" };
 static const char *kToolLbl[4] = { "Select", "Move", "Rotate", "Scale" };
-static const char *kAxisLbl[4] = { "Free", "X", "Y", "Z" };
+static const char *kSubLbl[3] = { "Vertex", "Edge", "Face" };
+static const char *kAxisLbl[5] = { "Free", "X", "Y", "Z", "Nrm" };
 
 static void apply_theme(float dp) {
     ImGui::StyleColorsDark();
@@ -29,6 +36,7 @@ static void apply_theme(float dp) {
     c[ImGuiCol_Button]        = ImVec4(0.20f, 0.22f, 0.27f, 1.00f);
     c[ImGuiCol_ButtonHovered] = ImVec4(0.27f, 0.30f, 0.38f, 1.00f);
     c[ImGuiCol_ButtonActive]  = ImVec4(0.22f, 0.44f, 0.86f, 1.00f);
+    c[ImGuiCol_FrameBg]       = ImVec4(0.16f, 0.17f, 0.21f, 1.00f);
     s.ScaleAllSizes(dp);
 }
 
@@ -63,8 +71,16 @@ static bool in_rect(float x, float y, const ImVec2 &a, const ImVec2 &b) {
 }
 
 bool ui_hit(float x, float y) {
+    if (s_modal) return true;
     return in_rect(x, y, s_tb0, s_tb1) || in_rect(x, y, s_sb0, s_sb1) ||
            in_rect(x, y, s_pl0, s_pl1) || in_rect(x, y, s_mn0, s_mn1);
+}
+
+bool ui_wants_text() { return ImGui::GetIO().WantTextInput; }
+
+void ui_toast(const char *text) {
+    snprintf(s_toast, sizeof s_toast, "%s", text);
+    s_toast_t = SDL_GetTicks();
 }
 
 float ui_snap_step(const UiState *st) {
@@ -87,7 +103,7 @@ static bool cbtn(const char *label, ImVec2 size, bool active) {
     return r;
 }
 
-/* toolbar button that wraps to a new row when out of horizontal space */
+/* top-bar button that wraps to a new row when out of horizontal space */
 static bool bar_btn(const char *label, float h, float limit, bool &first, bool active, bool enabled) {
     const ImGuiStyle &sty = ImGui::GetStyle();
     float w = ImGui::CalcTextSize(label).x + sty.FramePadding.x * 2.0f;
@@ -95,6 +111,16 @@ static bool bar_btn(const char *label, float h, float limit, bool &first, bool a
     first = false;
     if (!enabled) ImGui::BeginDisabled();
     bool r = cbtn(label, ImVec2(0, h), active);
+    if (!enabled) ImGui::EndDisabled();
+    return r && enabled;
+}
+
+/* palette button: 3 per row */
+static bool pbtn(const char *label, ImVec2 size, bool active, bool enabled = true) {
+    if (s_col % 3) ImGui::SameLine();
+    s_col++;
+    if (!enabled) ImGui::BeginDisabled();
+    bool r = cbtn(label, size, active);
     if (!enabled) ImGui::EndDisabled();
     return r && enabled;
 }
@@ -107,6 +133,7 @@ void ui_frame(UiState *st, const OrbitCam *cam) {
     const float dp = s_dp;
     const float btn = 44.0f * dp; /* min touch target */
     const ImVec2 disp = ImGui::GetIO().DisplaySize;
+    const bool edit = st->edit_mode != 0;
     const ImGuiWindowFlags fl = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                 ImGuiWindowFlags_NoNav;
@@ -119,10 +146,11 @@ void ui_frame(UiState *st, const OrbitCam *cam) {
         float limit = disp.x - 12.0f * dp - ImGui::GetStyle().WindowPadding.x;
         bool first = true;
         bool on = st->show_grid != 0;
-        if (bar_btn("Add Piece", btn, limit, first, st->add_open != 0, true)) st->add_open = !st->add_open;
-        if (bar_btn("Duplicate", btn, limit, first, false, st->has_sel != 0)) st->do_dup = 1;
+        if (bar_btn("Add Piece", btn, limit, first, st->add_open != 0, !edit)) st->add_open = !st->add_open;
+        if (bar_btn(edit ? "Object Mode" : "Edit Mode", btn, limit, first, edit, edit || st->block_sel != 0)) st->do_edit = 1;
+        if (bar_btn("Duplicate", btn, limit, first, false, !edit && st->block_sel != 0)) st->do_dup = 1;
         if (bar_btn("Delete", btn, limit, first, false, st->has_sel != 0)) st->do_del = 1;
-        if (bar_btn("Export .OBJ", btn, limit, first, false, st->n_blocks > 0)) st->do_export = 1;
+        if (bar_btn("Export", btn, limit, first, st->export_open != 0, st->n_blocks > 0)) st->export_open = 1;
         if (bar_btn("Reset View", btn, limit, first, false, true)) st->reset_view = 1;
         if (bar_btn(on ? "Grid: On" : "Grid: Off", btn, limit, first, on, true)) st->show_grid = !st->show_grid;
     }
@@ -131,27 +159,37 @@ void ui_frame(UiState *st, const OrbitCam *cam) {
 
     /* ---- left tool palette ---- */
     const float py = s_tb1.y + 8.0f * dp;
-    const ImVec2 bs(84.0f * dp, btn);
+    const ImVec2 bs(76.0f * dp, btn);
     ImGui::SetNextWindowPos(ImVec2(12.0f * dp, py));
     ImGui::Begin("##palette", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize);
-    for (int t = 0; t < 4; t++) {
-        if (cbtn(kToolLbl[t], bs, st->tool == t)) st->tool = t;
-        if ((t & 1) == 0) ImGui::SameLine();
+    s_col = 0;
+    if (edit) {
+        for (int i = 0; i < 3; i++)
+            if (pbtn(kSubLbl[i], bs, st->sel_mode == i)) st->sel_mode = i;
+        if (pbtn("Select", bs, st->tool == TOOL_SELECT)) st->tool = TOOL_SELECT;
+        if (pbtn("Move", bs, st->tool == TOOL_MOVE)) st->tool = TOOL_MOVE;
+        if (pbtn("Scale", bs, st->tool == TOOL_SCALE)) st->tool = TOOL_SCALE;
+        if (pbtn("Extrude", bs, false, st->has_sel != 0)) st->do_extrude = 1;
+        if (pbtn("Delete", bs, false, st->has_sel != 0)) st->do_del = 1;
+        if (pbtn("Multi", bs, st->multi != 0)) st->multi = !st->multi;
+    } else {
+        for (int t = 0; t < 4; t++)
+            if (pbtn(kToolLbl[t], bs, st->tool == t)) st->tool = t;
     }
-    if (cbtn("Snap", bs, st->snap_on != 0)) st->snap_on = !st->snap_on;
-    ImGui::SameLine();
-    if (ImGui::Button(kSnapLbl[st->snap_idx < 0 || st->snap_idx > 2 ? 1 : st->snap_idx], bs))
+    if (pbtn("Snap", bs, st->snap_on != 0)) st->snap_on = !st->snap_on;
+    if (pbtn(kSnapLbl[st->snap_idx < 0 || st->snap_idx > 2 ? 1 : st->snap_idx], bs, false))
         st->snap_idx = (st->snap_idx + 1) % 3;
-    for (int a = 1; a <= 3; a++) {
-        if (cbtn(kAxisLbl[a], bs, st->axis == a)) st->axis = (st->axis == a) ? AXIS_FREE : a;
-        if (a == 1 || a == 3) ImGui::SameLine();
+    const int naxes = edit ? 4 : 3;
+    for (int a = 1; a <= naxes; a++) {
+        int axv = (a == 4) ? AXIS_NORMAL : a;
+        if (pbtn(kAxisLbl[axv], bs, st->axis == axv)) st->axis = (st->axis == axv) ? AXIS_FREE : axv;
     }
-    if (ImGui::Button("Free", bs)) st->axis = AXIS_FREE;
+    if (pbtn("Free", bs, st->axis == AXIS_FREE)) st->axis = AXIS_FREE;
     grab_rect(s_pl0, s_pl1);
     ImGui::End();
 
     /* ---- Add Piece menu ---- */
-    if (st->add_open) {
+    if (st->add_open && !edit) {
         ImGui::SetNextWindowPos(ImVec2(s_pl1.x + 8.0f * dp, py));
         ImGui::Begin("##addmenu", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize);
         for (int t = 0; t < BLK_COUNT; t++) {
@@ -174,16 +212,46 @@ void ui_frame(UiState *st, const OrbitCam *cam) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::Begin("##status", nullptr, fl | ImGuiWindowFlags_NoBringToFrontOnFocus);
     vec3 p = cam_position(cam);
-    ImGui::Text("FPS %.0f | %s | Axis %s | Snap %s | Blocks %d | Cam %.1f,%.1f,%.1f | Hover %s | Prs %.2f%s%s",
-                st->fps, kToolLbl[st->tool & 3], kAxisLbl[st->axis & 3],
+    ImGui::Text("FPS %.0f | %s %s | %s | Axis %s | Snap %s | Blocks %d | Cam %.1f,%.1f,%.1f | Prs %.2f",
+                st->fps, edit ? "Edit" : "Object", edit ? kSubLbl[st->sel_mode % 3] : "",
+                kToolLbl[st->tool & 3], kAxisLbl[st->axis % 5],
                 st->snap_on ? kSnapLbl[st->snap_idx < 0 || st->snap_idx > 2 ? 1 : st->snap_idx] : "Off",
-                st->n_blocks, p.x, p.y, p.z, st->hover ? "yes" : "no", st->pressure,
-                st->msg[0] ? " | " : "", st->msg);
+                st->n_blocks, p.x, p.y, p.z, st->pressure);
     s_sb0 = ImGui::GetWindowPos();
     ImVec2 sz = ImGui::GetWindowSize();
     s_sb1 = ImVec2(s_sb0.x + sz.x, s_sb0.y + sz.y);
     ImGui::End();
     ImGui::PopStyleVar();
+
+    /* ---- export modal ---- */
+    s_modal = st->export_open != 0;
+    if (st->export_open) {
+        static const char *fmtLbl[4] = { ".FBX", ".GLB", ".OBJ", ".STL" };
+        ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y * 0.35f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::Begin("##export", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::TextUnformatted("Export map - name:");
+        ImGui::SetNextItemWidth(280.0f * dp);
+        ImGui::InputText("##mapname", st->export_name, sizeof st->export_name);
+        for (int i = 0; i < 4; i++) {
+            if (ImGui::Button(fmtLbl[i], ImVec2(134.0f * dp, btn))) {
+                st->do_export = i + 1; /* EXP_FBX, EXP_GLB, EXP_OBJ, EXP_STL */
+                st->export_open = 0;
+            }
+            if ((i & 1) == 0) ImGui::SameLine();
+        }
+        if (ImGui::Button("Cancel", ImVec2(278.0f * dp, btn))) st->export_open = 0;
+        ImGui::End();
+    }
+
+    /* ---- toast ---- */
+    if (s_toast[0] && (SDL_GetTicks() - s_toast_t) < 5000) {
+        ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y - sh - 12.0f * dp), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+        ImGui::Begin("##toast", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs);
+        ImGui::PushTextWrapPos(disp.x * 0.8f);
+        ImGui::TextUnformatted(s_toast);
+        ImGui::PopTextWrapPos();
+        ImGui::End();
+    }
 
     ImGui::Render();
 }
