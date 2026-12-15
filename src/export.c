@@ -62,6 +62,7 @@ typedef struct {
     Obj *o; int no, capo;
     float mat[64][3]; int nmat;
     int up_y;
+    float sc;
 } Soup;
 
 static int fa_push(FA *a, const float *s, int c) {
@@ -120,6 +121,7 @@ static int soup_tri(Soup *s, int oi, const float *a, const float *b, const float
     for (int k = 0; k < 3; k++) {
         float p[3];
         cv(s, src[k], p);
+        p[0] *= s->sc; p[1] *= s->sc; p[2] *= s->sc;
         if (!fa_push(&s->p, p, 3) || !fa_push(&s->n, cn, 3)) return 0;
         Obj *o = &s->o[oi];
         for (int q = 0; q < 3; q++) {
@@ -131,9 +133,10 @@ static int soup_tri(Soup *s, int oi, const float *a, const float *b, const float
     return 1;
 }
 
-static int soup_build(const MapScene *sc, int up_y, Soup *s) {
+static int soup_build(const MapScene *sc, int up_y, float scale, Soup *s) {
     memset(s, 0, sizeof *s);
     s->up_y = up_y;
+    s->sc = scale;
     int nvf = 0, ni = 0;
     const float *V = prim_verts(&nvf);
     const uint16_t *I = prim_indices(&ni);
@@ -435,12 +438,14 @@ static void clean_name(const char *in, char *out, int cap) {
     if (j == 0) snprintf(out, (size_t)cap, "map");
 }
 
-int export_scene(const MapScene *sc, const char *name, int fmt, char *msg, int cap) {
+int export_scene(const MapScene *sc, const char *name, int fmt, float scale, char *msg, int cap) {
     if (sc->n <= 0) { snprintf(msg, (size_t)cap, "Nothing to export"); return 0; }
+    if (!(scale >= 0.001f)) scale = 0.001f;
+    if (scale > 1000.0f) scale = 1000.0f;
     char base[64], fname[96], path[640];
     clean_name(name, base, sizeof base);
     Soup s;
-    if (!soup_build(sc, fmt != EXP_STL, &s)) { snprintf(msg, (size_t)cap, "Export failed (no geometry / memory)"); return 0; }
+    if (!soup_build(sc, fmt != EXP_STL, scale, &s)) { snprintf(msg, (size_t)cap, "Export failed (no geometry / memory)"); return 0; }
     Buf out = { 0 }, mtl = { 0 };
     const char *ext = "";
     int ok = 0;
