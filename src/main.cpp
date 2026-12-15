@@ -483,7 +483,7 @@ static void do_del() {
 
 static void do_export(int fmt) {
     char msg[320];
-    export_scene(&g_scene, g_ui.export_name, fmt, msg, sizeof msg);
+    export_scene(&g_scene, g_ui.export_name, fmt, g_ui.export_scale, msg, sizeof msg);
     ui_toast(msg);
 }
 
@@ -593,6 +593,7 @@ int main(int, char **) {
     g_ui.show_grid = 1; g_ui.snap_on = 1; g_ui.snap_idx = 1; g_ui.add_type = -1;
     g_ui.sel_mode = SEL_VERT;
     snprintf(g_ui.export_name, sizeof g_ui.export_name, "map");
+    g_ui.export_scale = 1.0f;
 
     scene_init(&g_scene);
     {
