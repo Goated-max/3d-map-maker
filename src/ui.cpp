@@ -227,11 +227,21 @@ void ui_frame(UiState *st, const OrbitCam *cam) {
     s_modal = st->export_open != 0;
     if (st->export_open) {
         static const char *fmtLbl[4] = { ".FBX", ".GLB", ".OBJ", ".STL" };
+        static const float kExpPreset[4] = { 0.01f, 0.1f, 1.0f, 10.0f };
+        static const char *kExpLbl[4] = { "x0.01", "x0.1", "x1", "x10" };
         ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y * 0.35f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
         ImGui::Begin("##export", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize);
         ImGui::TextUnformatted("Export map - name:");
         ImGui::SetNextItemWidth(280.0f * dp);
         ImGui::InputText("##mapname", st->export_name, sizeof st->export_name);
+        ImGui::TextUnformatted("Scale (1 unit = 1 m):");
+        ImGui::SetNextItemWidth(280.0f * dp);
+        ImGui::InputFloat("##expscale", &st->export_scale, 0.0f, 0.0f, "%.4g");
+        for (int i = 0; i < 4; i++) {
+            if (i) ImGui::SameLine();
+            if (cbtn(kExpLbl[i], ImVec2(62.0f * dp, btn), st->export_scale == kExpPreset[i]))
+                st->export_scale = kExpPreset[i];
+        }
         for (int i = 0; i < 4; i++) {
             if (ImGui::Button(fmtLbl[i], ImVec2(134.0f * dp, btn))) {
                 st->do_export = i + 1; /* EXP_FBX, EXP_GLB, EXP_OBJ, EXP_STL */
