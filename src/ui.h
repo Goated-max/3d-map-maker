@@ -27,6 +27,7 @@ struct UiState {
     int   do_export;   /* out: 0 none, else EXP_* */
     int   export_open;
     char  export_name[64];
+    float export_scale; /* multiplier baked into exported vertex positions */
 };
 
 bool  ui_init(SDL_Window *win, SDL_GLContext ctx, float dp);
