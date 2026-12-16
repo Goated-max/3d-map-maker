@@ -339,6 +339,7 @@ void viewport_render(const OrbitCam *cam, int w, int h, int show_grid,
         glEnableVertexAttribArray(1);
         for (int i = 0; i < sc->n; i++) {
             const MapBlock *b = &sc->d[i];
+            if (!b->visible) continue;
             float nr[9];
             mat4 mvp;
             model_mvp(&vp, b, &mvp, nr);
@@ -383,6 +384,7 @@ void viewport_render(const OrbitCam *cam, int w, int h, int show_grid,
         for (int i = 0; i < sc->n; i++) {
             const MapBlock *b = &sc->d[i];
             int editing = (i == edit_block);
+            if (!b->visible) continue;
             if (!b->selected && !editing) continue;
             mat4 mvp;
             model_mvp(&vp, b, &mvp, NULL);
@@ -417,7 +419,7 @@ void viewport_render(const OrbitCam *cam, int w, int h, int show_grid,
         }
 
         /* ---- edit-mode vertex dots ---- */
-        if (edit_block >= 0 && edit_block < sc->n) {
+        if (edit_block >= 0 && edit_block < sc->n && sc->d[edit_block].visible) {
             const MapBlock *b = &sc->d[edit_block];
             const EditableMesh *em = block_mesh(sc, b);
             if (em) {
