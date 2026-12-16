@@ -1,6 +1,8 @@
 #pragma once
 #include <SDL.h>
 #include "math3d.h"
+#include "map_scene.h"
+#include "undo.h"
 
 enum { TOOL_SELECT, TOOL_MOVE, TOOL_ROTATE, TOOL_SCALE };
 enum { AXIS_FREE, AXIS_X, AXIS_Y, AXIS_Z, AXIS_NORMAL };
@@ -26,14 +28,20 @@ struct UiState {
     int   do_dup, do_del, do_edit, do_extrude; /* out: one-shot requests */
     int   do_export;   /* out: 0 none, else EXP_* */
     int   export_open;
-    char  export_name[64];
+    char  export_name[64]; /* shared by export and project save/load */
     float export_scale; /* multiplier baked into exported vertex positions */
+    int   color_open;   /* color panel visible */
+    int   ol_open;      /* outliner drawer visible */
+    int   can_undo, can_redo;     /* in */
+    int   do_undo, do_redo;       /* out: one-shot requests */
+    int   do_save, do_load;       /* out: one-shot requests */
+    int   ol_select, ol_delete;   /* out: block index from outliner, -1 none */
 };
 
 bool  ui_init(SDL_Window *win, SDL_GLContext ctx, float dp);
 void  ui_shutdown();
 void  ui_process_event(const SDL_Event *e);
-void  ui_frame(UiState *st, const OrbitCam *cam); /* NewFrame + build + Render */
+void  ui_frame(UiState *st, const OrbitCam *cam, MapScene *scene, Undo *undo); /* NewFrame + build + Render */
 void  ui_render();
 bool  ui_hit(float x_px, float y_px);             /* point over any UI panel / modal */
 bool  ui_wants_text();                            /* a text field is active */
