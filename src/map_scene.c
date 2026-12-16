@@ -105,6 +105,8 @@ int scene_add(MapScene *s, int type, float x, float y, float z) {
     memset(b, 0, sizeof *b);
     b->type = type;
     b->mesh = -1;
+    b->visible = 1;
+    snprintf(b->name, sizeof b->name, "%s_%d", kNames[type], s->n);
     b->pos[0] = x; b->pos[1] = y; b->pos[2] = z;
     memcpy(b->scale, kDefScale[type], sizeof b->scale);
     memcpy(b->color, kDefColor[type], sizeof b->color);
