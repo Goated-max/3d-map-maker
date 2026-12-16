@@ -7,6 +7,8 @@
 #include "mesh_edit.h"
 #include "select.h"
 #include "export.h"
+#include "undo.h"
+#include "project_io.h"
 #include "viewport.h"
 #include "ui.h"
 
@@ -17,6 +19,7 @@ struct Ptr   { int down, op, hit; float sx, sy, trav; };
 struct Touch { SDL_FingerID id; float x, y; int active; Ptr p; };
 struct Op {
     int active, kind, src, idx, edit; /* edit: 1 = mesh element op */
+    int pushed, moved;                /* undo step taken at begin / op changed something */
     float sx, sy, lx, ly, ux, uy;
     MapBlock start, orig;             /* object-mode snapshots */
     vec3 grab, piv, dir;
@@ -29,8 +32,8 @@ static Op       g_op;
 static OrbitCam g_cam;
 static MapScene g_scene;
 static UiState  g_ui;
-static EditableMesh g_undo;           /* single-level edit-mode undo */
-static int      g_undo_block = -1, g_edit_block = -1, g_prev_sub = SEL_VERT;
+static Undo     g_hist;               /* 20-step undo/redo ring */
+static int      g_edit_block = -1, g_prev_sub = SEL_VERT;
 static int      g_w = 1, g_h = 1;
 static int      g_mid = 0, g_left = 0, g_alt_orbit = 0, g_mouse_ui = 0, g_ti = 0;
 static float    g_mx = 0, g_my = 0, g_tap = 10.0f, g_dp = 1.0f;
@@ -39,6 +42,7 @@ static Uint32   g_hover_ms = 0;
 static int   touch_count() { return g_t[0].active + g_t[1].active; }
 static float snap_step() { return g_ui.snap_on ? ui_snap_step(&g_ui) : 0.0f; }
 static int   multi_on() { return g_ui.multi || (SDL_GetModState() & KMOD_SHIFT) != 0; }
+static int   hist_push() { return undo_push(&g_hist, &g_scene); }
 
 static mat4 cur_vp() {
     mat4 p = mat4_perspective(g_cam.fov, (float)g_w / (float)(g_h > 0 ? g_h : 1), 0.25f, 200.0f);
@@ -88,7 +92,7 @@ static int move_plane_hit(float x, float y, vec3 p0, int zlock, vec3 *hit) {
     return sel_ray_plane(o, d, p0, n, hit);
 }
 
-static int oop_begin(int kind, float x, float y, int src) {
+static int oop_begin(int kind, float x, float y, int src, int push) {
     int i = scene_selected(&g_scene);
     if (i < 0 || g_op.active) return 0;
     g_op.edit = 0;
@@ -99,6 +103,8 @@ static int oop_begin(int kind, float x, float y, int src) {
         vec3 p0 = v3(g_op.orig.pos[0], g_op.orig.pos[1], g_op.orig.pos[2]);
         if (!move_plane_hit(x, y, p0, g_ui.axis == AXIS_Z, &g_op.grab)) return 0;
     }
+    g_op.pushed = push ? hist_push() : 0;
+    g_op.moved = 0;
     g_op.active = 1;
     return 1;
 }
@@ -114,6 +120,7 @@ static void oop_rebase() {
 
 static void oop_update(float x, float y) {
     g_op.lx = x; g_op.ly = y;
+    g_op.moved = 1;
     MapBlock *b = &g_scene.d[g_op.idx];
     const MapBlock *o = &g_op.orig;
     const float step = snap_step();
@@ -189,7 +196,7 @@ static void eop_axis_setup(float x, float y) {
     }
 }
 
-static int eop_begin(int kind, float x, float y, int src) {
+static int eop_begin(int kind, float x, float y, int src, int push) {
     EditableMesh *m = em();
     if (!m || g_op.active || !emesh_has_selection(m)) return 0;
     if (kind != TOOL_MOVE && kind != TOOL_SCALE) return 0;
@@ -202,8 +209,8 @@ static int eop_begin(int kind, float x, float y, int src) {
         emesh_free(&g_op.pre); emesh_free(&g_op.base);
         return 0;
     }
-    emesh_copy(&g_undo, &g_op.pre);
-    g_undo_block = g_edit_block;
+    g_op.pushed = push ? hist_push() : 0;
+    g_op.moved = 0;
     g_op.edit = 1; g_op.kind = kind; g_op.src = src; g_op.idx = g_edit_block;
     g_op.sx = g_op.lx = x; g_op.sy = g_op.ly = y;
     eop_axis_setup(x, y);
@@ -223,6 +230,7 @@ static void eop_update(float x, float y) {
     EditableMesh *m = em();
     if (!m) return;
     g_op.lx = x; g_op.ly = y;
+    g_op.moved = 1;
     Xf xf = edit_xf();
     const float step = snap_step();
     const int ax = g_ui.axis;
@@ -266,11 +274,13 @@ static void op_rebase() {
 
 static void op_end() {
     if (!g_op.active) return;
+    if (g_op.pushed && !g_op.moved) undo_drop(&g_hist); /* nothing changed: no undo step */
     if (g_op.src == 1 || g_ui.axis == AXIS_NORMAL) g_ui.axis = AXIS_FREE;
     emesh_free(&g_op.pre);
     emesh_free(&g_op.base);
     g_op.active = 0;
     g_op.edit = 0;
+    g_op.pushed = g_op.moved = 0;
 }
 
 static void op_cancel() {
@@ -281,6 +291,7 @@ static void op_cancel() {
     } else if (g_op.idx < g_scene.n) {
         g_scene.d[g_op.idx] = g_op.start;
     }
+    g_op.moved = 0; /* cancelled: drop the undo step taken at begin */
     op_end();
 }
 
@@ -306,7 +317,6 @@ static void enter_edit() {
 
 static void exit_edit() {
     op_end();
-    emesh_free(&g_undo);
     g_edit_block = -1;
     g_ui.edit_mode = 0;
     g_ui.tool = TOOL_SELECT;
@@ -315,12 +325,14 @@ static void exit_edit() {
 
 static void toggle_edit() { if (g_ui.edit_mode) exit_edit(); else enter_edit(); }
 
-static void undo_pop() {
-    EditableMesh *m = em();
-    if (!m || !g_undo.v || g_undo_block != g_edit_block) { ui_toast("Nothing to undo"); return; }
-    emesh_copy(m, &g_undo);
-    emesh_free(&g_undo);
-    ui_toast("Undone");
+/* Ctrl+Z / Undo button (redo = 0) and Ctrl+Y / Ctrl+Shift+Z / Redo button (redo = 1) */
+static void do_undo(int redo) {
+    if (g_op.active) op_cancel();
+    int n0 = g_scene.n;
+    int ok = redo ? undo_redo(&g_hist, &g_scene) : undo_undo(&g_hist, &g_scene);
+    if (!ok) { ui_toast(redo ? "Nothing to redo" : "Nothing to undo"); return; }
+    if (g_ui.edit_mode && (g_scene.n != n0 || !em())) exit_edit();
+    ui_toast(redo ? "Redone" : "Undone");
 }
 
 static void do_extrude(int modal) {
@@ -332,18 +344,20 @@ static void do_extrude(int modal) {
     EditableMesh pre;
     memset(&pre, 0, sizeof pre);
     if (!emesh_copy(&pre, m)) return;
-    if (!emesh_extrude(m)) { emesh_free(&pre); return; }
+    int pushed = hist_push();
+    if (!emesh_extrude(m)) {
+        if (pushed) undo_drop(&g_hist);
+        emesh_free(&pre);
+        return;
+    }
     g_ui.axis = AXIS_NORMAL;
     g_ui.tool = TOOL_MOVE;
-    emesh_copy(&g_undo, &pre);
-    g_undo_block = g_edit_block;
-    if (modal) {
-        if (eop_begin(TOOL_MOVE, g_mx, g_my, 1)) {
-            emesh_free(&g_op.pre);
-            g_op.pre = pre;             /* cancel reverts the extrusion too */
-            emesh_copy(&g_undo, &g_op.pre);
-            return;
-        }
+    if (modal && eop_begin(TOOL_MOVE, g_mx, g_my, 1, 0)) {
+        emesh_free(&g_op.pre);
+        g_op.pre = pre;             /* cancel reverts the extrusion too */
+        g_op.pushed = pushed;
+        g_op.moved = 1;             /* the extrusion itself is a change */
+        return;
     }
     emesh_free(&pre);
 }
@@ -351,9 +365,9 @@ static void do_extrude(int modal) {
 static void edit_delete() {
     EditableMesh *m = em();
     if (!m || g_op.active || !emesh_has_selection(m)) return;
-    emesh_copy(&g_undo, m);
-    g_undo_block = g_edit_block;
+    int pushed = hist_push();
     int n = emesh_delete(m, g_ui.sel_mode);
+    if (n == 0 && pushed) undo_drop(&g_hist);
     char t[64];
     snprintf(t, sizeof t, "Deleted %d face%s", n, n == 1 ? "" : "s");
     ui_toast(t);
@@ -369,14 +383,14 @@ static void ptr_down(Ptr &p, float x, float y) {
         if (m && g_ui.tool != TOOL_SELECT && p.hit >= 0) {
             if (!emesh_is_selected(m, g_ui.sel_mode, p.hit))
                 emesh_select(m, g_ui.sel_mode, p.hit, multi_on());
-            p.op = eop_begin(g_ui.tool, x, y, 0);
+            p.op = eop_begin(g_ui.tool, x, y, 0, 1);
         }
         return;
     }
     p.hit = pick_at(x, y);
     if (g_ui.tool != TOOL_SELECT && p.hit >= 0) {
         scene_select_only(&g_scene, p.hit);
-        p.op = oop_begin(g_ui.tool, x, y, 0);
+        p.op = oop_begin(g_ui.tool, x, y, 0, 1);
     }
 }
 
@@ -457,8 +471,12 @@ static void touch_up(const SDL_Event &e) {
 /* ---------------- scene actions (object mode) ---------------- */
 static void do_add(int type) {
     float st = snap_step();
+    int pushed = hist_push();
     int i = scene_add(&g_scene, type, g_cam.target.x, g_cam.target.y, 0.0f);
-    if (i < 0) return;
+    if (i < 0) {
+        if (pushed) undo_drop(&g_hist);
+        return;
+    }
     if (st > 0.0f) block_snap_min(&g_scene.d[i], st, 7);
     scene_select_only(&g_scene, i);
 }
@@ -466,8 +484,12 @@ static void do_add(int type) {
 static int do_dup() {
     int i = scene_selected(&g_scene);
     if (i < 0) return -1;
+    int pushed = hist_push();
     int j = scene_duplicate(&g_scene, i);
-    if (j < 0) return -1;
+    if (j < 0) {
+        if (pushed) undo_drop(&g_hist);
+        return -1;
+    }
     float st = snap_step();
     g_scene.d[j].pos[0] += st > 0.0f ? st : 0.5f;
     if (st > 0.0f) block_snap_min(&g_scene.d[j], st, 7);
@@ -478,13 +500,44 @@ static int do_dup() {
 static void do_del() {
     if (g_op.active) op_cancel();
     int i = scene_selected(&g_scene);
-    if (i >= 0) scene_remove(&g_scene, i);
+    if (i < 0) return;
+    hist_push();
+    scene_remove(&g_scene, i);
 }
 
 static void do_export(int fmt) {
     char msg[320];
     export_scene(&g_scene, g_ui.export_name, fmt, g_ui.export_scale, msg, sizeof msg);
     ui_toast(msg);
+}
+
+/* ---------------- project save / load (.map) ---------------- */
+static void do_save() {
+    char msg[320];
+    project_save(&g_scene, g_ui.export_name, msg, sizeof msg);
+    ui_toast(msg);
+}
+
+static void load_path(const char *path) {
+    char msg[320];
+    if (g_op.active) op_cancel();
+    int pushed = hist_push();
+    if (!project_load_file(&g_scene, path, msg, sizeof msg)) {
+        if (pushed) undo_drop(&g_hist);
+        ui_toast(msg);
+        return;
+    }
+    if (g_ui.edit_mode) exit_edit();
+    g_ui.add_open = 0;
+    ui_toast(msg);
+}
+
+static void do_load() {
+    if (g_op.active) op_cancel();
+    if (project_request_open()) { ui_toast("Choose a .map file to open"); return; }
+    char path[640];
+    project_fallback_path(g_ui.export_name, path, sizeof path);
+    load_path(path);
 }
 
 /* ---------------- keyboard ---------------- */
@@ -528,26 +581,31 @@ static void key_down(const SDL_Event &e) {
     case SDL_SCANCODE_G:
         if (ctrl) break;
         g_ui.tool = TOOL_MOVE;
-        if (edit) eop_begin(TOOL_MOVE, g_mx, g_my, 1); else oop_begin(TOOL_MOVE, g_mx, g_my, 1);
+        if (edit) eop_begin(TOOL_MOVE, g_mx, g_my, 1, 1); else oop_begin(TOOL_MOVE, g_mx, g_my, 1, 1);
         break;
     case SDL_SCANCODE_S:
-        if (ctrl) break;
+        if (ctrl) { do_save(); break; }
         g_ui.tool = TOOL_SCALE;
-        if (edit) eop_begin(TOOL_SCALE, g_mx, g_my, 1); else oop_begin(TOOL_SCALE, g_mx, g_my, 1);
+        if (edit) eop_begin(TOOL_SCALE, g_mx, g_my, 1, 1); else oop_begin(TOOL_SCALE, g_mx, g_my, 1, 1);
+        break;
+    case SDL_SCANCODE_O:
+        if (ctrl) do_load();
         break;
     case SDL_SCANCODE_R:
-        if (!ctrl && !edit) { g_ui.tool = TOOL_ROTATE; oop_begin(TOOL_ROTATE, g_mx, g_my, 1); }
+        if (!ctrl && !edit) { g_ui.tool = TOOL_ROTATE; oop_begin(TOOL_ROTATE, g_mx, g_my, 1, 1); }
         break;
     case SDL_SCANCODE_E: if (edit && !ctrl) do_extrude(1); break;
     case SDL_SCANCODE_D:
-        if (shift && !edit && do_dup() >= 0) { g_ui.tool = TOOL_MOVE; oop_begin(TOOL_MOVE, g_mx, g_my, 1); }
+        if (shift && !edit && do_dup() >= 0) { g_ui.tool = TOOL_MOVE; oop_begin(TOOL_MOVE, g_mx, g_my, 1, 0); }
         break;
     case SDL_SCANCODE_X: case SDL_SCANCODE_DELETE:
         if (edit) edit_delete(); else do_del();
         break;
-    case SDL_SCANCODE_Y: toggle_axis(AXIS_Y); break;
+    case SDL_SCANCODE_Y:
+        if (ctrl) do_undo(1); else toggle_axis(AXIS_Y);
+        break;
     case SDL_SCANCODE_Z:
-        if (ctrl && edit) undo_pop(); else toggle_axis(AXIS_Z);
+        if (ctrl) do_undo(shift ? 1 : 0); else toggle_axis(AXIS_Z);
         break;
     default: break;
     }
@@ -591,10 +649,12 @@ int main(int, char **) {
 
     memset(&g_ui, 0, sizeof g_ui);
     g_ui.show_grid = 1; g_ui.snap_on = 1; g_ui.snap_idx = 1; g_ui.add_type = -1;
+    g_ui.ol_select = g_ui.ol_delete = -1;
     g_ui.sel_mode = SEL_VERT;
     snprintf(g_ui.export_name, sizeof g_ui.export_name, "map");
     g_ui.export_scale = 1.0f;
 
+    undo_init(&g_hist);
     scene_init(&g_scene);
     {
         int i = scene_add(&g_scene, BLK_CUBE, 0.0f, 0.0f, 0.0f);
@@ -699,10 +759,12 @@ int main(int, char **) {
             g_ui.block_sel = scene_selected(&g_scene) >= 0;
             g_ui.has_sel = m ? emesh_has_selection(m) : g_ui.block_sel;
             g_ui.n_blocks = g_scene.n;
+            g_ui.can_undo = undo_can_undo(&g_hist);
+            g_ui.can_redo = undo_can_redo(&g_hist);
         }
-        ui_frame(&g_ui, &g_cam);
+        ui_frame(&g_ui, &g_cam, &g_scene, &g_hist);
 
-        { /* soft keyboard for the export name field */
+        { /* soft keyboard for the name / scale / rename fields */
             int want = ui_wants_text() ? 1 : 0;
             if (want && !g_ti) SDL_StartTextInput();
             else if (!want && g_ti) SDL_StopTextInput();
@@ -710,15 +772,42 @@ int main(int, char **) {
         }
 
         if (g_ui.add_type >= 0) { do_add(g_ui.add_type); g_ui.add_type = -1; }
+        if (g_ui.do_undo)    { g_ui.do_undo = 0;    do_undo(0); }
+        if (g_ui.do_redo)    { g_ui.do_redo = 0;    do_undo(1); }
         if (g_ui.do_edit)    { g_ui.do_edit = 0;    toggle_edit(); }
         if (g_ui.do_extrude) { g_ui.do_extrude = 0; do_extrude(0); }
         if (g_ui.do_dup)     { g_ui.do_dup = 0;     if (!g_ui.edit_mode) { if (g_op.active) op_cancel(); do_dup(); } }
         if (g_ui.do_del)     { g_ui.do_del = 0;     if (g_ui.edit_mode) edit_delete(); else do_del(); }
+        if (g_ui.do_save)    { g_ui.do_save = 0;    do_save(); }
+        if (g_ui.do_load)    { g_ui.do_load = 0;    do_load(); }
         if (g_ui.do_export)  { int f = g_ui.do_export; g_ui.do_export = 0; do_export(f); }
+        if (g_ui.ol_select >= 0) {
+            int i = g_ui.ol_select;
+            g_ui.ol_select = -1;
+            if (!g_ui.edit_mode && i < g_scene.n) {
+                if (g_op.active) op_cancel();
+                scene_select_only(&g_scene, i);
+            }
+        }
+        if (g_ui.ol_delete >= 0) {
+            int i = g_ui.ol_delete;
+            g_ui.ol_delete = -1;
+            if (!g_ui.edit_mode && i < g_scene.n) {
+                if (g_op.active) op_cancel();
+                scene_select_only(&g_scene, i);
+                do_del();
+            }
+        }
 
         {
             char pm[320];
             if (export_poll(pm, sizeof pm)) ui_toast(pm);
+        }
+        {
+            char pp[640];
+            int r = project_poll_open(pp, sizeof pp);
+            if (r == 1) { load_path(pp); remove(pp); }
+            else if (r == 2) ui_toast("Open cancelled");
         }
 
         viewport_render(&g_cam, g_w, g_h, g_ui.show_grid, &g_scene, g_ui.edit_mode ? g_edit_block : -1);
@@ -727,7 +816,7 @@ int main(int, char **) {
     }
 
     op_end();
-    emesh_free(&g_undo);
+    undo_free(&g_hist);
     scene_free(&g_scene);
     ui_shutdown();
     viewport_shutdown();
