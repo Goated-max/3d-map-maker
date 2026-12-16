@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "map_scene.h"
 #include "export.h"
+#include "undo.h"
 #include "imgui.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl3.h"
@@ -10,15 +11,32 @@
 static float  s_dp = 1.0f;
 static bool   s_modal = false;
 static ImVec2 s_tb0, s_tb1, s_sb0, s_sb1, s_pl0, s_pl1, s_mn0, s_mn1;
+static ImVec2 s_cl0, s_cl1, s_ol0, s_ol1, s_ob0, s_ob1;
 static char   s_toast[320];
 static Uint32 s_toast_t = 0;
 static int    s_col = 0;
+static bool   s_ol_drag = false;
+static bool   s_ren_active = false;
+static char   s_ren[24];
+static const char *s_color_name = "Preset colors";
 
 static const float kSnap[3] = { 0.25f, 0.5f, 1.0f };
 static const char *kSnapLbl[3] = { "0.25m", "0.5m", "1.0m" };
 static const char *kToolLbl[4] = { "Select", "Move", "Rotate", "Scale" };
 static const char *kSubLbl[3] = { "Vertex", "Edge", "Face" };
 static const char *kAxisLbl[5] = { "Free", "X", "Y", "Z", "Nrm" };
+
+struct Preset { const char *n; float c[3]; };
+static const Preset kPre[8] = {
+    { "Wall Gray",     { 0.60f, 0.62f, 0.66f } },
+    { "Floor Dark",    { 0.22f, 0.23f, 0.26f } },
+    { "Grass Green",   { 0.30f, 0.62f, 0.28f } },
+    { "Hazard Orange", { 0.95f, 0.50f, 0.10f } },
+    { "Water Blue",    { 0.20f, 0.45f, 0.85f } },
+    { "Wood Brown",    { 0.45f, 0.30f, 0.18f } },
+    { "Sand Tan",      { 0.80f, 0.70f, 0.48f } },
+    { "Brick Red",     { 0.70f, 0.25f, 0.22f } }
+};
 
 static void apply_theme(float dp) {
     ImGui::StyleColorsDark();
@@ -73,7 +91,9 @@ static bool in_rect(float x, float y, const ImVec2 &a, const ImVec2 &b) {
 bool ui_hit(float x, float y) {
     if (s_modal) return true;
     return in_rect(x, y, s_tb0, s_tb1) || in_rect(x, y, s_sb0, s_sb1) ||
-           in_rect(x, y, s_pl0, s_pl1) || in_rect(x, y, s_mn0, s_mn1);
+           in_rect(x, y, s_pl0, s_pl1) || in_rect(x, y, s_mn0, s_mn1) ||
+           in_rect(x, y, s_cl0, s_cl1) || in_rect(x, y, s_ol0, s_ol1) ||
+           in_rect(x, y, s_ob0, s_ob1);
 }
 
 bool ui_wants_text() { return ImGui::GetIO().WantTextInput; }
@@ -125,7 +145,12 @@ static bool pbtn(const char *label, ImVec2 size, bool active, bool enabled = tru
     return r && enabled;
 }
 
-void ui_frame(UiState *st, const OrbitCam *cam) {
+static void paint_selected(MapScene *sc, const float c[3]) {
+    for (int i = 0; i < sc->n; i++)
+        if (sc->d[i].selected) memcpy(sc->d[i].color, c, 3 * sizeof(float));
+}
+
+void ui_frame(UiState *st, const OrbitCam *cam, MapScene *scene, Undo *undo) {
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
@@ -146,10 +171,21 @@ void ui_frame(UiState *st, const OrbitCam *cam) {
         float limit = disp.x - 12.0f * dp - ImGui::GetStyle().WindowPadding.x;
         bool first = true;
         bool on = st->show_grid != 0;
-        if (bar_btn("Add Piece", btn, limit, first, st->add_open != 0, !edit)) st->add_open = !st->add_open;
+        if (bar_btn("Undo", btn, limit, first, false, st->can_undo != 0)) st->do_undo = 1;
+        if (bar_btn("Redo", btn, limit, first, false, st->can_redo != 0)) st->do_redo = 1;
+        if (bar_btn("Add Piece", btn, limit, first, st->add_open != 0, !edit)) {
+            st->add_open = !st->add_open;
+            if (st->add_open) st->color_open = 0;
+        }
         if (bar_btn(edit ? "Object Mode" : "Edit Mode", btn, limit, first, edit, edit || st->block_sel != 0)) st->do_edit = 1;
         if (bar_btn("Duplicate", btn, limit, first, false, !edit && st->block_sel != 0)) st->do_dup = 1;
         if (bar_btn("Delete", btn, limit, first, false, st->has_sel != 0)) st->do_del = 1;
+        if (bar_btn("Color", btn, limit, first, st->color_open != 0, st->block_sel != 0)) {
+            st->color_open = !st->color_open;
+            if (st->color_open) st->add_open = 0;
+        }
+        if (bar_btn("Save Project", btn, limit, first, false, true)) st->do_save = 1;
+        if (bar_btn("Load Project", btn, limit, first, false, true)) st->do_load = 1;
         if (bar_btn("Export", btn, limit, first, st->export_open != 0, st->n_blocks > 0)) st->export_open = 1;
         if (bar_btn("Reset View", btn, limit, first, false, true)) st->reset_view = 1;
         if (bar_btn(on ? "Grid: On" : "Grid: Off", btn, limit, first, on, true)) st->show_grid = !st->show_grid;
@@ -204,6 +240,50 @@ void ui_frame(UiState *st, const OrbitCam *cam) {
         s_mn0 = s_mn1 = ImVec2(0, 0);
     }
 
+    /* ---- Block color panel ---- */
+    if (st->color_open && st->block_sel) {
+        const ImGuiStyle &cs = ImGui::GetStyle();
+        const float sw = 56.0f * dp;
+        const float pw = 4.0f * sw + 3.0f * cs.ItemSpacing.x;
+        ImGui::SetNextWindowPos(ImVec2(s_pl1.x + 8.0f * dp, py));
+        ImGui::Begin("##colors", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize);
+        for (int i = 0; i < 8; i++) {
+            char id[16];
+            snprintf(id, sizeof id, "##pre%d", i);
+            if (i % 4) ImGui::SameLine();
+            if (ImGui::ColorButton(id, ImVec4(kPre[i].c[0], kPre[i].c[1], kPre[i].c[2], 1.0f),
+                                   ImGuiColorEditFlags_NoAlpha | ImGuiColorEditFlags_NoTooltip, ImVec2(sw, sw))) {
+                undo_push(undo, scene);
+                paint_selected(scene, kPre[i].c);
+                s_color_name = kPre[i].n;
+            }
+        }
+        ImGui::TextUnformatted(s_color_name);
+        float col[3] = { 0.5f, 0.5f, 0.5f };
+        const int si = scene_selected(scene);
+        if (si >= 0) memcpy(col, scene->d[si].color, sizeof col);
+        ImGui::ColorButton("##cur", ImVec4(col[0], col[1], col[2], 1.0f),
+                           ImGuiColorEditFlags_NoAlpha | ImGuiColorEditFlags_NoTooltip, ImVec2(pw, 30.0f * dp));
+        static const char *kFmt[3] = { "R %.2f", "G %.2f", "B %.2f" };
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(16.0f * dp, 14.5f * dp));
+        for (int k = 0; k < 3; k++) {
+            ImGui::PushID(k);
+            ImGui::SetNextItemWidth(pw);
+            bool ch = ImGui::SliderFloat("##rgb", &col[k], 0.0f, 1.0f, kFmt[k]);
+            if (ImGui::IsItemActivated()) undo_push(undo, scene);
+            if (ch) {
+                paint_selected(scene, col);
+                s_color_name = "Custom RGB";
+            }
+            ImGui::PopID();
+        }
+        ImGui::PopStyleVar();
+        grab_rect(s_cl0, s_cl1);
+        ImGui::End();
+    } else {
+        s_cl0 = s_cl1 = ImVec2(0, 0);
+    }
+
     /* ---- bottom status bar ---- */
     const ImGuiStyle &sty = ImGui::GetStyle();
     float sh = ImGui::GetTextLineHeight() + sty.WindowPadding.y * 2.0f;
@@ -223,6 +303,90 @@ void ui_frame(UiState *st, const OrbitCam *cam) {
     ImGui::End();
     ImGui::PopStyleVar();
 
+    /* ---- scene outliner: edge tab + collapsible right drawer ---- */
+    {
+        const float dw = 300.0f * dp, tw = 52.0f * dp, mg = 12.0f * dp, pad = sty.WindowPadding.x;
+        const float dx = disp.x - dw - mg;
+        const float tx = st->ol_open ? dx - tw - 2.0f * pad - 6.0f * dp : disp.x - tw - 2.0f * pad - mg;
+        ImGui::SetNextWindowPos(ImVec2(tx, disp.y * 0.5f - btn));
+        ImGui::Begin("##oltab", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize);
+        if (ImGui::Button(st->ol_open ? ">" : "List", ImVec2(tw, btn * 2.0f))) st->ol_open = !st->ol_open;
+        grab_rect(s_ob0, s_ob1);
+        ImGui::End();
+
+        if (st->ol_open) {
+            ImGui::SetNextWindowPos(ImVec2(dx, mg));
+            ImGui::SetNextWindowSize(ImVec2(dw, disp.y - sh - 2.0f * mg));
+            ImGui::Begin("##outliner", nullptr, fl);
+            ImGui::Text("Outliner (%d)", scene->n);
+            const int sel = scene_selected(scene);
+            const float footer = sel >= 0 ? btn + sty.ItemSpacing.y : 0.0f;
+            float listH = ImGui::GetContentRegionAvail().y - footer;
+            if (listH < btn) listH = btn;
+            ImGui::BeginChild("##ollist", ImVec2(0.0f, listH));
+            {
+                ImGuiIO &io = ImGui::GetIO();
+                const bool blocked = s_ol_drag; /* a drag-scroll must not trigger row buttons */
+                const float bw = 52.0f * dp;
+                for (int i = 0; i < scene->n; i++) {
+                    MapBlock *b = &scene->d[i];
+                    ImGui::PushID(i);
+                    if (cbtn(b->visible ? "On" : "Off", ImVec2(bw, btn), b->visible != 0) && !blocked) {
+                        undo_push(undo, scene);
+                        b->visible = !b->visible;
+                    }
+                    ImGui::SameLine();
+                    const float nw = ImGui::GetContentRegionAvail().x - bw - sty.ItemSpacing.x;
+                    if (edit) ImGui::BeginDisabled();
+                    if (!b->visible) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.90f, 0.91f, 0.93f, 0.40f));
+                    if (cbtn(b->name[0] ? b->name : block_type_name(b->type), ImVec2(nw, btn), b->selected != 0) && !blocked)
+                        st->ol_select = i;
+                    if (!b->visible) ImGui::PopStyleColor();
+                    ImGui::SameLine();
+                    if (ImGui::Button("Del", ImVec2(bw, btn)) && !blocked) st->ol_delete = i;
+                    if (edit) ImGui::EndDisabled();
+                    ImGui::PopID();
+                }
+                /* touch drag-scroll for the list */
+                if (io.MouseDown[0]) {
+                    const float ddx = io.MousePos.x - io.MouseClickedPos[0].x;
+                    const float ddy = io.MousePos.y - io.MouseClickedPos[0].y;
+                    const float thr = 10.0f * dp;
+                    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                        (s_ol_drag || ddx * ddx + ddy * ddy > thr * thr)) {
+                        s_ol_drag = true;
+                        ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+                    }
+                } else {
+                    s_ol_drag = false;
+                }
+            }
+            ImGui::EndChild();
+
+            if (sel >= 0) {
+                MapBlock *b = &scene->d[sel];
+                if (!s_ren_active) snprintf(s_ren, sizeof s_ren, "%s", b->name);
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(16.0f * dp, 14.5f * dp));
+                ImGui::SetNextItemWidth(-1.0f);
+                bool enter = ImGui::InputText("##rename", s_ren, sizeof s_ren, ImGuiInputTextFlags_EnterReturnsTrue);
+                bool done = ImGui::IsItemDeactivatedAfterEdit();
+                s_ren_active = ImGui::IsItemActive();
+                ImGui::PopStyleVar();
+                if ((enter || done) && s_ren[0] && strcmp(s_ren, b->name) != 0) {
+                    undo_push(undo, scene);
+                    snprintf(b->name, sizeof b->name, "%s", s_ren);
+                }
+            } else {
+                s_ren_active = false;
+            }
+            grab_rect(s_ol0, s_ol1);
+            ImGui::End();
+        } else {
+            s_ol0 = s_ol1 = ImVec2(0, 0);
+            s_ren_active = false;
+        }
+    }
+
     /* ---- export modal ---- */
     s_modal = st->export_open != 0;
     if (st->export_open) {
@@ -231,7 +395,7 @@ void ui_frame(UiState *st, const OrbitCam *cam) {
         static const char *kExpLbl[4] = { "x0.01", "x0.1", "x1", "x10" };
         ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y * 0.35f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
         ImGui::Begin("##export", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize);
-        ImGui::TextUnformatted("Export map - name:");
+        ImGui::TextUnformatted("Name (export + project):");
         ImGui::SetNextItemWidth(280.0f * dp);
         ImGui::InputText("##mapname", st->export_name, sizeof st->export_name);
         ImGui::TextUnformatted("Scale (1 unit = 1 m):");
