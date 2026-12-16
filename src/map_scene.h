@@ -14,6 +14,8 @@ typedef struct {
     float pos[3], rot[3], scale[3], color[3];
     int   selected;
     int   mesh; /* index into MapScene.m, -1 = built-in primitive */
+    int   visible; /* 0 = hidden in viewport and picking */
+    char  name[24];
 } MapBlock;
 
 typedef struct {
