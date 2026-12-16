@@ -79,6 +79,7 @@ int sel_pick(const MapScene *s, vec3 o, vec3 d, float *t_out) {
     float bt = 1e30f;
     for (int i = 0; i < s->n; i++) {
         const MapBlock *b = &s->d[i];
+        if (!b->visible) continue;
         float R[9];
         block_rot(b, R);
         vec3 lo = to_local(b, R, o, 1), ld = to_local(b, R, d, 0);
