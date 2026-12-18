@@ -9,6 +9,7 @@
 #include "export.h"
 #include "undo.h"
 #include "project_io.h"
+#include "walk_mode.h"
 #include "viewport.h"
 #include "ui.h"
 
@@ -25,24 +26,41 @@ struct Op {
     vec3 grab, piv, dir;
     EditableMesh pre, base;           /* edit-mode snapshots */
 };
+struct LoopCut {                      /* last loop cut, kept so the Slide slider can redo it */
+    int active, mode;
+    EditableMesh base;                /* mesh + selection before the cut */
+};
 
 static Touch    g_t[2];
 static Ptr      g_mp;
 static Op       g_op;
-static OrbitCam g_cam;
+static LoopCut  g_lc;
+static OrbitCam g_cam, g_cam_saved;
 static MapScene g_scene;
 static UiState  g_ui;
 static Undo     g_hist;               /* 20-step undo/redo ring */
+static Walker   g_walk;               /* first-person playtest (no heap use) */
 static int      g_edit_block = -1, g_prev_sub = SEL_VERT;
 static int      g_w = 1, g_h = 1;
 static int      g_mid = 0, g_left = 0, g_alt_orbit = 0, g_mouse_ui = 0, g_ti = 0;
 static float    g_mx = 0, g_my = 0, g_tap = 10.0f, g_dp = 1.0f;
 static Uint32   g_hover_ms = 0;
 
+/* walk-mode pointers: left stick, right look drag, jump button, mouse look */
+static SDL_FingerID g_joy_id = 0, g_look_id = 0, g_jump_id = 0;
+static int   g_joy_on = 0, g_look_on = 0, g_jump_on = 0, g_wlook = 0;
+static float g_joy_ox = 0, g_joy_oy = 0, g_joy_kx = 0, g_joy_ky = 0, g_look_x = 0, g_look_y = 0;
+
 static int   touch_count() { return g_t[0].active + g_t[1].active; }
 static float snap_step() { return g_ui.snap_on ? ui_snap_step(&g_ui) : 0.0f; }
 static int   multi_on() { return g_ui.multi || (SDL_GetModState() & KMOD_SHIFT) != 0; }
 static int   hist_push() { return undo_push(&g_hist, &g_scene); }
+
+static void lc_end() {
+    if (g_lc.active) emesh_free(&g_lc.base);
+    g_lc.active = 0;
+    g_ui.lc_active = 0;
+}
 
 static mat4 cur_vp() {
     mat4 p = mat4_perspective(g_cam.fov, (float)g_w / (float)(g_h > 0 ? g_h : 1), 0.25f, 200.0f);
@@ -200,6 +218,7 @@ static int eop_begin(int kind, float x, float y, int src, int push) {
     EditableMesh *m = em();
     if (!m || g_op.active || !emesh_has_selection(m)) return 0;
     if (kind != TOOL_MOVE && kind != TOOL_SCALE) return 0;
+    lc_end();
     Xf xf = edit_xf();
     float c[3], cw[3];
     emesh_sel_center(m, c);
@@ -317,6 +336,7 @@ static void enter_edit() {
 
 static void exit_edit() {
     op_end();
+    lc_end();
     g_edit_block = -1;
     g_ui.edit_mode = 0;
     g_ui.tool = TOOL_SELECT;
@@ -328,6 +348,7 @@ static void toggle_edit() { if (g_ui.edit_mode) exit_edit(); else enter_edit(); 
 /* Ctrl+Z / Undo button (redo = 0) and Ctrl+Y / Ctrl+Shift+Z / Redo button (redo = 1) */
 static void do_undo(int redo) {
     if (g_op.active) op_cancel();
+    lc_end();
     int n0 = g_scene.n;
     int ok = redo ? undo_redo(&g_hist, &g_scene) : undo_undo(&g_hist, &g_scene);
     if (!ok) { ui_toast(redo ? "Nothing to redo" : "Nothing to undo"); return; }
@@ -341,6 +362,7 @@ static void do_extrude(int modal) {
     int any = 0;
     for (int f = 0; f < m->nf; f++) any |= m->fs[f];
     if (!any) { ui_toast("Extrude: select a face first (Face mode)"); return; }
+    lc_end();
     EditableMesh pre;
     memset(&pre, 0, sizeof pre);
     if (!emesh_copy(&pre, m)) return;
@@ -365,12 +387,96 @@ static void do_extrude(int modal) {
 static void edit_delete() {
     EditableMesh *m = em();
     if (!m || g_op.active || !emesh_has_selection(m)) return;
+    lc_end();
     int pushed = hist_push();
     int n = emesh_delete(m, g_ui.sel_mode);
     if (n == 0 && pushed) undo_drop(&g_hist);
     char t[64];
     snprintf(t, sizeof t, "Deleted %d face%s", n, n == 1 ? "" : "s");
     ui_toast(t);
+}
+
+/* ---------------- loop cut (Ctrl+R / Loop Cut button) ---------------- */
+static void do_loopcut() {
+    EditableMesh *m = em();
+    if (!m || g_op.active) return;
+    if (!emesh_has_selection(m)) { ui_toast("Loop Cut: select an edge or a quad face first"); return; }
+    lc_end();
+    EditableMesh base;
+    memset(&base, 0, sizeof base);
+    if (!emesh_copy(&base, m)) return;
+    int pushed = hist_push();
+    int n = emesh_loop_cut(m, g_ui.sel_mode, g_ui.lc_slide);
+    if (n <= 0) {
+        if (pushed) undo_drop(&g_hist);
+        emesh_free(&base);
+        ui_toast("Loop Cut: nothing to cut (needs quad faces)");
+        return;
+    }
+    g_lc.base = base;
+    g_lc.mode = g_ui.sel_mode;
+    g_lc.active = 1;
+    g_ui.lc_active = 1;
+    if (g_ui.sel_mode == SEL_FACE) { g_ui.sel_mode = SEL_EDGE; g_prev_sub = SEL_EDGE; } /* new loop is selected */
+    ui_toast("Loop Cut: slide it with the Slide slider in Tools");
+}
+
+/* Slide slider moved: redo the cut from the pre-cut mesh with the new factor (one undo step covers it). */
+static void lc_apply() {
+    EditableMesh *m = em();
+    if (!m || !g_lc.active) return;
+    if (!emesh_copy(m, &g_lc.base)) return;
+    emesh_loop_cut(m, g_lc.mode, g_ui.lc_slide);
+}
+
+/* ---------------- mirror / array ---------------- */
+static void do_mirror(int axis) {
+    static const char *an[3] = { "X", "Y", "Z" };
+    char t[64];
+    if (axis < 0 || axis > 2) return;
+    if (g_op.active) op_cancel();
+    lc_end();
+    if (g_ui.edit_mode) {
+        EditableMesh *m = em();
+        if (!m) return;
+        int pushed = hist_push();
+        if (!emesh_mirror(m, axis)) { if (pushed) undo_drop(&g_hist); return; }
+        snprintf(t, sizeof t, "Mirrored mesh on %s", an[axis]);
+        ui_toast(t);
+        return;
+    }
+    if (scene_selected(&g_scene) < 0) { ui_toast("Select a piece first"); return; }
+    int pushed = hist_push();
+    if (scene_mirror_selected(&g_scene, axis) <= 0) {
+        if (pushed) undo_drop(&g_hist);
+        ui_toast("Mirror failed (out of memory)");
+        return;
+    }
+    snprintf(t, sizeof t, "Mirrored on %s", an[axis]);
+    ui_toast(t);
+}
+
+static void do_array() {
+    char t[64];
+    if (g_op.active) op_cancel();
+    int i = scene_selected(&g_scene);
+    if (g_ui.edit_mode || i < 0) { ui_toast("Array: select a piece in Object Mode"); return; }
+    int pushed = hist_push();
+    int n = scene_array(&g_scene, i, g_ui.arr_cnt[0], g_ui.arr_cnt[1], g_ui.arr_cnt[2],
+                        g_ui.arr_off[0], g_ui.arr_off[1], g_ui.arr_off[2]);
+    if (n <= 0) {
+        if (pushed) undo_drop(&g_hist);
+        ui_toast(n < 0 ? "Array: too many pieces (limit 8192)" : "Array: set a Count above 1");
+        return;
+    }
+    snprintf(t, sizeof t, "Array: %d linked cop%s", n, n == 1 ? "y" : "ies");
+    ui_toast(t);
+}
+
+static void do_array_fit() {
+    int i = scene_selected(&g_scene);
+    if (i < 0) return;
+    scene_block_extent(&g_scene, i, g_ui.arr_off); /* offsets = piece size: pieces butt together */
 }
 
 /* ---------------- pointer (finger / pen / mouse) ---------------- */
@@ -407,7 +513,7 @@ static void ptr_up(Ptr &p) {
     } else if (p.trav < g_tap) {
         if (g_ui.edit_mode) {
             EditableMesh *m = em();
-            if (m) emesh_select(m, g_ui.sel_mode, p.hit, multi_on());
+            if (m) { lc_end(); emesh_select(m, g_ui.sel_mode, p.hit, multi_on()); }
         } else {
             scene_select_only(&g_scene, p.hit);
         }
@@ -415,11 +521,96 @@ static void ptr_up(Ptr &p) {
     p.down = 0; p.op = 0;
 }
 
+/* ---------------- walk / playtest mode ---------------- */
+static void walk_touch_reset() {
+    g_joy_on = g_look_on = g_jump_on = g_wlook = 0;
+}
+
+static void enter_walk() {
+    if (g_op.active) op_cancel();
+    if (g_ui.edit_mode) exit_edit();
+    lc_end();
+    scene_select_only(&g_scene, -1);
+    g_ui.add_open = g_ui.color_open = g_ui.tools_open = g_ui.export_open = 0;
+    for (int i = 0; i < 2; i++) { g_t[i].active = 0; g_t[i].p.down = 0; g_t[i].p.op = 0; }
+    g_mp.down = 0;
+    g_left = g_mid = g_alt_orbit = 0;
+    walk_touch_reset();
+    g_cam_saved = g_cam;
+    walk_enter(&g_walk, &g_scene, &g_cam);
+    g_cam.fov = 70.0f * 0.01745329252f;
+    g_ui.walk_on = 1;
+    ui_toast("Playtest: WASD or left stick, drag to look, Space or Jump, P / Esc exits");
+}
+
+static void exit_walk() {
+    walk_exit(&g_walk);
+    walk_touch_reset();
+    g_cam = g_cam_saved;
+    g_ui.walk_on = 0;
+}
+
+static void walk_touch_down(SDL_FingerID id, float x, float y) {
+    WalkCircle jc;
+    walk_layout_jump(g_w, g_h, g_dp, &jc);
+    float dx = x - jc.cx, dy = y - jc.cy;
+    if (dx * dx + dy * dy <= jc.r * jc.r * 1.4f) {
+        g_walk.jump = 1;
+        g_jump_on = 1; g_jump_id = id;
+        return;
+    }
+    if (x < (float)g_w * 0.45f && !g_joy_on) {
+        g_joy_on = 1; g_joy_id = id;
+        g_joy_ox = g_joy_kx = x;
+        g_joy_oy = g_joy_ky = y;
+        return;
+    }
+    if (!g_look_on) {
+        g_look_on = 1; g_look_id = id;
+        g_look_x = x; g_look_y = y;
+    }
+}
+
+static void walk_touch_move(SDL_FingerID id, float x, float y) {
+    if (g_joy_on && id == g_joy_id) {
+        g_joy_kx = x; g_joy_ky = y;
+    } else if (g_look_on && id == g_look_id) {
+        g_walk.look_dx += (x - g_look_x) * 1.6f; /* touch look is a little faster than mouse look */
+        g_walk.look_dy += (y - g_look_y) * 1.6f;
+        g_look_x = x; g_look_y = y;
+    }
+}
+
+static void walk_touch_up(SDL_FingerID id) {
+    if (g_joy_on && id == g_joy_id) g_joy_on = 0;
+    if (g_look_on && id == g_look_id) g_look_on = 0;
+    if (g_jump_on && id == g_jump_id) g_jump_on = 0;
+}
+
+static void walk_inputs() {
+    float mx = 0.0f, my = 0.0f;
+    const Uint8 *ks = SDL_GetKeyboardState(nullptr);
+    if (ks[SDL_SCANCODE_W] || ks[SDL_SCANCODE_UP]) my += 1.0f;
+    if (ks[SDL_SCANCODE_S] || ks[SDL_SCANCODE_DOWN]) my -= 1.0f;
+    if (ks[SDL_SCANCODE_D] || ks[SDL_SCANCODE_RIGHT]) mx += 1.0f;
+    if (ks[SDL_SCANCODE_A] || ks[SDL_SCANCODE_LEFT]) mx -= 1.0f;
+    if (g_joy_on) {
+        WalkCircle j;
+        walk_layout_joy(g_w, g_h, g_dp, &j);
+        float dx = (g_joy_kx - g_joy_ox) / j.r, dy = (g_joy_ky - g_joy_oy) / j.r;
+        mx += dx;
+        my -= dy;
+    }
+    g_walk.move_x = mx;
+    g_walk.move_y = my;
+}
+
 /* ---------------- touch ---------------- */
 static void touch_down(const SDL_Event &e) {
     float x = e.tfinger.x * g_w, y = e.tfinger.y * g_h;
     g_ui.pressure = e.tfinger.pressure;
     if (ui_hit(x, y)) return;
+    if (g_walk.active) { walk_touch_down(e.tfinger.fingerId, x, y); return; }
     for (int i = 0; i < 2; i++) {
         if (!g_t[i].active) {
             g_t[i].active = 1; g_t[i].id = e.tfinger.fingerId;
@@ -437,6 +628,10 @@ static void touch_down(const SDL_Event &e) {
 
 static void touch_move(const SDL_Event &e) {
     g_ui.pressure = e.tfinger.pressure;
+    if (g_walk.active) {
+        walk_touch_move(e.tfinger.fingerId, e.tfinger.x * g_w, e.tfinger.y * g_h);
+        return;
+    }
     int idx = -1;
     for (int i = 0; i < 2; i++)
         if (g_t[i].active && g_t[i].id == e.tfinger.fingerId) idx = i;
@@ -460,6 +655,7 @@ static void touch_move(const SDL_Event &e) {
 }
 
 static void touch_up(const SDL_Event &e) {
+    if (g_walk.active) { walk_touch_up(e.tfinger.fingerId); return; }
     for (int i = 0; i < 2; i++)
         if (g_t[i].active && g_t[i].id == e.tfinger.fingerId) {
             g_t[i].active = 0;
@@ -528,6 +724,7 @@ static void load_path(const char *path) {
         return;
     }
     if (g_ui.edit_mode) exit_edit();
+    lc_end();
     g_ui.add_open = 0;
     ui_toast(msg);
 }
@@ -547,6 +744,12 @@ static void key_down(const SDL_Event &e) {
     int ctrl = (e.key.keysym.mod & KMOD_CTRL) != 0;
     int shift = (e.key.keysym.mod & KMOD_SHIFT) != 0;
 
+    if (g_walk.active) { /* playtest: Esc / P exit, Space jumps, WASD is polled each frame */
+        if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_P) exit_walk();
+        else if (sc == SDL_SCANCODE_SPACE) g_walk.jump = 1;
+        return;
+    }
+
     if (g_op.active) { /* modal: X/Y/Z lock, Enter confirm, Esc cancel */
         switch (sc) {
         case SDL_SCANCODE_X: toggle_axis(AXIS_X); break;
@@ -562,6 +765,9 @@ static void key_down(const SDL_Event &e) {
     const int edit = g_ui.edit_mode;
     switch (sc) {
     case SDL_SCANCODE_TAB: toggle_edit(); break;
+    case SDL_SCANCODE_P:
+        if (!ctrl) enter_walk();
+        break;
     case SDL_SCANCODE_KP_1: cam_set_view(&g_cam, ctrl ? VIEW_BACK : VIEW_FRONT); break;
     case SDL_SCANCODE_KP_3: cam_set_view(&g_cam, ctrl ? VIEW_LEFT : VIEW_RIGHT); break;
     case SDL_SCANCODE_KP_7: cam_set_view(&g_cam, ctrl ? VIEW_BOTTOM : VIEW_TOP); break;
@@ -592,7 +798,8 @@ static void key_down(const SDL_Event &e) {
         if (ctrl) do_load();
         break;
     case SDL_SCANCODE_R:
-        if (!ctrl && !edit) { g_ui.tool = TOOL_ROTATE; oop_begin(TOOL_ROTATE, g_mx, g_my, 1, 1); }
+        if (ctrl) { if (edit) do_loopcut(); }
+        else if (!edit) { g_ui.tool = TOOL_ROTATE; oop_begin(TOOL_ROTATE, g_mx, g_my, 1, 1); }
         break;
     case SDL_SCANCODE_E: if (edit && !ctrl) do_extrude(1); break;
     case SDL_SCANCODE_D:
@@ -653,6 +860,9 @@ int main(int, char **) {
     g_ui.sel_mode = SEL_VERT;
     snprintf(g_ui.export_name, sizeof g_ui.export_name, "map");
     g_ui.export_scale = 1.0f;
+    g_ui.arr_cnt[0] = 3; g_ui.arr_cnt[1] = 1; g_ui.arr_cnt[2] = 1;
+    g_ui.arr_off[0] = g_ui.arr_off[1] = g_ui.arr_off[2] = 1.0f;
+    g_ui.lc_slide = 0.0f;
 
     undo_init(&g_hist);
     scene_init(&g_scene);
@@ -678,6 +888,7 @@ int main(int, char **) {
             case SDL_APP_DIDENTERFOREGROUND:
                 paused = 0;
                 for (int i = 0; i < 2; i++) { g_t[i].active = 0; g_t[i].p.down = 0; g_t[i].p.op = 0; }
+                walk_touch_reset();
                 break;
             case SDL_FINGERDOWN: touch_down(e); break;
             case SDL_FINGERMOTION: touch_move(e); break;
@@ -686,6 +897,11 @@ int main(int, char **) {
             case SDL_MOUSEBUTTONDOWN:
                 if (e.button.which == SDL_TOUCH_MOUSEID) break;
                 g_mx = (float)e.button.x; g_my = (float)e.button.y;
+                if (g_walk.active) { /* hold left or right button to look around */
+                    if (!ui_hit(g_mx, g_my) && (e.button.button == SDL_BUTTON_LEFT || e.button.button == SDL_BUTTON_RIGHT))
+                        g_wlook = 1;
+                    break;
+                }
                 if (g_op.active && g_op.src == 1) { /* modal: click confirms, RMB cancels */
                     if (e.button.button == SDL_BUTTON_RIGHT) op_cancel(); else op_end();
                     break;
@@ -702,6 +918,10 @@ int main(int, char **) {
                 break;
             case SDL_MOUSEBUTTONUP:
                 if (e.button.which == SDL_TOUCH_MOUSEID) break;
+                if (g_walk.active) {
+                    if (e.button.button == SDL_BUTTON_LEFT || e.button.button == SDL_BUTTON_RIGHT) g_wlook = 0;
+                    break;
+                }
                 if (e.button.button == SDL_BUTTON_MIDDLE) g_mid = 0;
                 if (e.button.button == SDL_BUTTON_LEFT) {
                     g_left = 0; g_alt_orbit = 0;
@@ -712,6 +932,10 @@ int main(int, char **) {
                 if (e.motion.which == SDL_TOUCH_MOUSEID) break;
                 g_hover_ms = SDL_GetTicks();
                 g_mx = (float)e.motion.x; g_my = (float)e.motion.y;
+                if (g_walk.active) {
+                    if (g_wlook) { g_walk.look_dx += (float)e.motion.xrel; g_walk.look_dy += (float)e.motion.yrel; }
+                    break;
+                }
                 if (g_op.active && g_op.src == 1) { op_update(g_mx, g_my); break; }
                 SDL_Keymod m = SDL_GetModState();
                 float dx = (float)e.motion.xrel, dy = (float)e.motion.yrel;
@@ -727,6 +951,7 @@ int main(int, char **) {
             }
             case SDL_MOUSEWHEEL: {
                 if (e.wheel.which == SDL_TOUCH_MOUSEID) break;
+                if (g_walk.active) break;
                 int mx, my;
                 SDL_GetMouseState(&mx, &my);
                 if (!ui_hit((float)mx, (float)my)) cam_zoom(&g_cam, powf(0.9f, e.wheel.preciseY));
@@ -739,7 +964,8 @@ int main(int, char **) {
         if (paused) { SDL_Delay(100); continue; }
 
         Uint64 now = SDL_GetPerformanceCounter();
-        acc += (float)(now - last) / (float)freq;
+        float dt = (float)(now - last) / (float)freq;
+        acc += dt;
         last = now;
         frames++;
         if (acc >= 0.5f) { g_ui.fps = (float)frames / acc; acc = 0.0f; frames = 0; }
@@ -750,8 +976,15 @@ int main(int, char **) {
         /* sub-mode switch (palette buttons or 1/2/3 keys) */
         if (g_ui.edit_mode && g_ui.sel_mode != g_prev_sub) {
             EditableMesh *m = em();
+            lc_end();
             if (m) emesh_set_mode(m, g_ui.sel_mode);
             g_prev_sub = g_ui.sel_mode;
+        }
+
+        if (g_walk.active) {
+            walk_inputs();
+            walk_update(&g_walk, &g_scene, dt);
+            walk_camera(&g_walk, &g_cam);
         }
 
         {
@@ -761,6 +994,12 @@ int main(int, char **) {
             g_ui.n_blocks = g_scene.n;
             g_ui.can_undo = undo_can_undo(&g_hist);
             g_ui.can_redo = undo_can_redo(&g_hist);
+            g_ui.lc_active = g_lc.active;
+            g_ui.walk_on = g_walk.active;
+            g_ui.joy_on = g_joy_on;
+            g_ui.jump_down = g_jump_on;
+            g_ui.joy_ox = g_joy_ox; g_ui.joy_oy = g_joy_oy;
+            g_ui.joy_kx = g_joy_kx; g_ui.joy_ky = g_joy_ky;
         }
         ui_frame(&g_ui, &g_cam, &g_scene, &g_hist);
 
@@ -771,31 +1010,39 @@ int main(int, char **) {
             g_ti = want;
         }
 
-        if (g_ui.add_type >= 0) { do_add(g_ui.add_type); g_ui.add_type = -1; }
-        if (g_ui.do_undo)    { g_ui.do_undo = 0;    do_undo(0); }
-        if (g_ui.do_redo)    { g_ui.do_redo = 0;    do_undo(1); }
-        if (g_ui.do_edit)    { g_ui.do_edit = 0;    toggle_edit(); }
-        if (g_ui.do_extrude) { g_ui.do_extrude = 0; do_extrude(0); }
-        if (g_ui.do_dup)     { g_ui.do_dup = 0;     if (!g_ui.edit_mode) { if (g_op.active) op_cancel(); do_dup(); } }
-        if (g_ui.do_del)     { g_ui.do_del = 0;     if (g_ui.edit_mode) edit_delete(); else do_del(); }
-        if (g_ui.do_save)    { g_ui.do_save = 0;    do_save(); }
-        if (g_ui.do_load)    { g_ui.do_load = 0;    do_load(); }
-        if (g_ui.do_export)  { int f = g_ui.do_export; g_ui.do_export = 0; do_export(f); }
-        if (g_ui.ol_select >= 0) {
-            int i = g_ui.ol_select;
-            g_ui.ol_select = -1;
-            if (!g_ui.edit_mode && i < g_scene.n) {
-                if (g_op.active) op_cancel();
-                scene_select_only(&g_scene, i);
+        if (g_ui.do_walk)    { g_ui.do_walk = 0;    if (g_walk.active) exit_walk(); else enter_walk(); }
+        if (!g_walk.active) {
+            if (g_ui.add_type >= 0) { do_add(g_ui.add_type); g_ui.add_type = -1; }
+            if (g_ui.do_undo)    { g_ui.do_undo = 0;    do_undo(0); }
+            if (g_ui.do_redo)    { g_ui.do_redo = 0;    do_undo(1); }
+            if (g_ui.do_edit)    { g_ui.do_edit = 0;    toggle_edit(); }
+            if (g_ui.do_extrude) { g_ui.do_extrude = 0; do_extrude(0); }
+            if (g_ui.do_loopcut) { g_ui.do_loopcut = 0; do_loopcut(); }
+            if (g_ui.lc_changed) { g_ui.lc_changed = 0; lc_apply(); }
+            if (g_ui.do_mirror)  { int a = g_ui.do_mirror - 1; g_ui.do_mirror = 0; do_mirror(a); }
+            if (g_ui.do_array_fit) { g_ui.do_array_fit = 0; do_array_fit(); }
+            if (g_ui.do_array)   { g_ui.do_array = 0;   do_array(); }
+            if (g_ui.do_dup)     { g_ui.do_dup = 0;     if (!g_ui.edit_mode) { if (g_op.active) op_cancel(); do_dup(); } }
+            if (g_ui.do_del)     { g_ui.do_del = 0;     if (g_ui.edit_mode) edit_delete(); else do_del(); }
+            if (g_ui.do_save)    { g_ui.do_save = 0;    do_save(); }
+            if (g_ui.do_load)    { g_ui.do_load = 0;    do_load(); }
+            if (g_ui.do_export)  { int f = g_ui.do_export; g_ui.do_export = 0; do_export(f); }
+            if (g_ui.ol_select >= 0) {
+                int i = g_ui.ol_select;
+                g_ui.ol_select = -1;
+                if (!g_ui.edit_mode && i < g_scene.n) {
+                    if (g_op.active) op_cancel();
+                    scene_select_only(&g_scene, i);
+                }
             }
-        }
-        if (g_ui.ol_delete >= 0) {
-            int i = g_ui.ol_delete;
-            g_ui.ol_delete = -1;
-            if (!g_ui.edit_mode && i < g_scene.n) {
-                if (g_op.active) op_cancel();
-                scene_select_only(&g_scene, i);
-                do_del();
+            if (g_ui.ol_delete >= 0) {
+                int i = g_ui.ol_delete;
+                g_ui.ol_delete = -1;
+                if (!g_ui.edit_mode && i < g_scene.n) {
+                    if (g_op.active) op_cancel();
+                    scene_select_only(&g_scene, i);
+                    do_del();
+                }
             }
         }
 
@@ -806,16 +1053,18 @@ int main(int, char **) {
         {
             char pp[640];
             int r = project_poll_open(pp, sizeof pp);
-            if (r == 1) { load_path(pp); remove(pp); }
+            if (r == 1) { if (g_walk.active) exit_walk(); load_path(pp); remove(pp); }
             else if (r == 2) ui_toast("Open cancelled");
         }
 
-        viewport_render(&g_cam, g_w, g_h, g_ui.show_grid, &g_scene, g_ui.edit_mode ? g_edit_block : -1);
+        viewport_render(&g_cam, g_w, g_h, g_walk.active ? 0 : g_ui.show_grid, &g_scene,
+                        g_ui.edit_mode ? g_edit_block : -1);
         ui_render();
         SDL_GL_SwapWindow(win);
     }
 
     op_end();
+    lc_end();
     undo_free(&g_hist);
     scene_free(&g_scene);
     ui_shutdown();
