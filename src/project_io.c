@@ -55,9 +55,7 @@ static int blk_mesh(const MapScene *s, int i) {
     return (mi >= 0 && mi < s->nm && s->m[mi].v) ? mi : -1;
 }
 
-static int serialize(const MapScene *s, Buf *o) {
-    int nm = 0, k = 0;
-    for (int i = 0; i < s->n; i++) if (blk_mesh(s, i) >= 0) nm++;
+static int serialize_body(const MapScene *s, Buf *o, const int *map, const int *inv, int nm) {
     CK(put_u32(o, PROJ_MAGIC));
     CK(put_u32(o, PROJ_VER));
     CK(put_u32(o, (uint32_t)s->n));
@@ -65,7 +63,8 @@ static int serialize(const MapScene *s, Buf *o) {
     for (int i = 0; i < s->n; i++) {
         const MapBlock *b = &s->d[i];
         const float *arr[4] = { b->pos, b->rot, b->scale, b->color };
-        int mi = blk_mesh(s, i) >= 0 ? k++ : -1;
+        int src = blk_mesh(s, i);
+        int mi = src >= 0 ? map[src] : -1;
         char nm_buf[NAME_LEN];
         CK(put_u32(o, (uint32_t)b->type));
         for (int q = 0; q < 4; q++)
@@ -76,16 +75,33 @@ static int serialize(const MapScene *s, Buf *o) {
         strncpy(nm_buf, b->name, NAME_LEN - 1);
         CK(buf_put(o, nm_buf, NAME_LEN));
     }
-    for (int i = 0; i < s->n; i++) {
-        int mi = blk_mesh(s, i);
-        if (mi < 0) continue;
-        const EditableMesh *m = &s->m[mi];
+    for (int j = 0; j < nm; j++) {
+        const EditableMesh *m = &s->m[inv[j]];
         CK(put_u32(o, (uint32_t)m->nv));
         CK(put_u32(o, (uint32_t)m->nf));
         for (int a = 0; a < m->nv * 3; a++) CK(put_f32(o, m->v[a]));
         for (int a = 0; a < m->nf * 4; a++) CK(put_u32(o, (uint32_t)m->f[a]));
     }
     return 1;
+}
+
+/* Linked instances share one mesh record in the file. */
+static int serialize(const MapScene *s, Buf *o) {
+    int nm = 0, ok;
+    int *map = NULL, *inv = NULL;
+    if (s->nm > 0) {
+        map = (int *)malloc((size_t)s->nm * 2 * sizeof(int));
+        if (!map) return 0;
+        inv = map + s->nm;
+        for (int i = 0; i < s->nm; i++) map[i] = -1;
+    }
+    for (int i = 0; i < s->n; i++) {
+        int mi = blk_mesh(s, i);
+        if (mi >= 0 && map[mi] < 0) { map[mi] = nm; inv[nm++] = mi; }
+    }
+    ok = serialize_body(s, o, map, inv, nm);
+    free(map);
+    return ok;
 }
 
 /* ---------------- parse ---------------- */
@@ -128,7 +144,6 @@ static int mesh_alloc(EditableMesh *m, int nv, int nf) {
 /* Fills t (zeroed by caller). On failure the caller frees t with scene_free. */
 static int parse(MapScene *t, const uint8_t *data, size_t n) {
     Rd r;
-    uint8_t *used = NULL;
     r.d = data; r.n = n; r.p = 0; r.bad = 0;
     if (rd_u32(&r) != PROJ_MAGIC || rd_u32(&r) != PROJ_VER) return 0;
     uint32_t nb = rd_u32(&r), nm = rd_u32(&r);
@@ -143,8 +158,6 @@ static int parse(MapScene *t, const uint8_t *data, size_t n) {
         if (!t->m) return 0;
         t->capm = t->nm = (int)nm;
     }
-    used = (uint8_t *)calloc(nm ? (size_t)nm : 1u, 1);
-    if (!used) return 0;
 
     for (uint32_t i = 0; i < nb; i++) {
         MapBlock *b = &t->d[i];
@@ -167,8 +180,7 @@ static int parse(MapScene *t, const uint8_t *data, size_t n) {
         }
         b->visible = rd_u32(&r) ? 1 : 0;
         int32_t mi = rd_i32(&r);
-        if (mi < -1 || mi >= (int32_t)nm || (mi >= 0 && used[mi])) goto fail;
-        if (mi >= 0) used[mi] = 1;
+        if (mi < -1 || mi >= (int32_t)nm) goto fail;
         b->mesh = mi;
         rd_bytes(&r, b->name, NAME_LEN);
         b->name[NAME_LEN - 1] = 0;
@@ -195,10 +207,8 @@ static int parse(MapScene *t, const uint8_t *data, size_t n) {
         }
         emesh_rebuild_edges(m);
     }
-    free(used);
     return !r.bad;
 fail:
-    free(used);
     return 0;
 }
 
