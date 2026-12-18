@@ -485,3 +485,186 @@ void emesh_op_scale(EditableMesh *m, const EditableMesh *base, const Xf *x,
         xf_inv(x, w, m->v + i * 3);
     }
 }
+
+/* ---------------- mirror ---------------- */
+int emesh_mirror(EditableMesh *m, int axis) {
+    if (axis < 0 || axis > 2 || m->nv <= 0) return 0;
+    for (int i = 0; i < m->nv; i++) {
+        float *p = m->v + i * 3;
+        p[axis] = (axis == 2) ? 1.0f - p[axis] : -p[axis];
+    }
+    for (int f = 0; f < m->nf; f++) {
+        int *fv = m->f + f * 4;
+        int t;
+        if (fv[3] < 0) {
+            t = fv[0]; fv[0] = fv[2]; fv[2] = t;
+        } else {
+            t = fv[0]; fv[0] = fv[3]; fv[3] = t;
+            t = fv[1]; fv[1] = fv[2]; fv[2] = t;
+        }
+    }
+    return 1;
+}
+
+/* ---------------- loop cut ---------------- */
+typedef struct {
+    EditableMesh *m;
+    int nf0;
+    int *rf, *eu, *ew, *ou, *ow; /* ring quads: face, entry edge u->w, parallel opposite edge ou->ow */
+    int nr;
+    uint8_t *inring;
+    int *sa, *sb, *sv;           /* split edges (a,b) -> new vertex */
+    int ns;
+    float t;
+} LoopCut;
+
+static float dist3(const float *a, const float *b) {
+    float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+    return sqrtf(x * x + y * y + z * z);
+}
+
+static int lc_find_face(const EditableMesh *m, int nf0, int a, int b, int skip) {
+    for (int f = 0; f < nf0; f++) {
+        if (f == skip) continue;
+        const int *fv = m->f + f * 4;
+        int n = face_n(m, f);
+        for (int k = 0; k < n; k++) {
+            int p = fv[k], q = fv[(k + 1) % n];
+            if ((p == a && q == b) || (p == b && q == a)) return f;
+        }
+    }
+    return -1;
+}
+
+/* quad fv, edge u->w: returns 1 if w follows u, 2 if w precedes u, 0 if not an edge.
+   (u2,w2) is the parallel edge on the far side (u2 adjacent to u, w2 adjacent to w). */
+static int lc_opposite(const int *fv, int u, int w, int *u2, int *w2) {
+    for (int k = 0; k < 4; k++) {
+        if (fv[k] != u) continue;
+        if (fv[(k + 1) & 3] == w) { *u2 = fv[(k + 3) & 3]; *w2 = fv[(k + 2) & 3]; return 1; }
+        if (fv[(k + 3) & 3] == w) { *u2 = fv[(k + 1) & 3]; *w2 = fv[(k + 2) & 3]; return 2; }
+    }
+    return 0;
+}
+
+static int lc_lookup(const LoopCut *c, int u, int w) {
+    for (int i = 0; i < c->ns; i++)
+        if ((c->sa[i] == u && c->sb[i] == w) || (c->sa[i] == w && c->sb[i] == u)) return c->sv[i];
+    return -1;
+}
+
+static int lc_split(LoopCut *c, int u, int w) {
+    int v = lc_lookup(c, u, w);
+    if (v >= 0) return v;
+    float p[3];
+    for (int a = 0; a < 3; a++) {
+        float pu = c->m->v[u * 3 + a], pw = c->m->v[w * 3 + a];
+        p[a] = pu + (pw - pu) * c->t;
+    }
+    v = push_vert(c->m, p);
+    if (v < 0) return -1;
+    c->sa[c->ns] = u; c->sb[c->ns] = w; c->sv[c->ns] = v;
+    c->ns++;
+    return v;
+}
+
+/* Walk the quad ring starting in face f across edge u->w until it closes or hits a boundary / triangle. */
+static void lc_walk(LoopCut *c, int f, int u, int w) {
+    while (f >= 0 && !c->inring[f]) {
+        const int *fv = c->m->f + f * 4;
+        int u2, w2;
+        if (fv[3] < 0 || !lc_opposite(fv, u, w, &u2, &w2)) break;
+        if (lc_split(c, u, w) < 0 || lc_split(c, u2, w2) < 0) break;
+        c->inring[f] = 1;
+        c->rf[c->nr] = f; c->eu[c->nr] = u; c->ew[c->nr] = w;
+        c->ou[c->nr] = u2; c->ow[c->nr] = w2;
+        c->nr++;
+        f = lc_find_face(c->m, c->nf0, u2, w2, f);
+        u = u2; w = w2;
+    }
+}
+
+int emesh_loop_cut(EditableMesh *m, int sel_mode, float slide) {
+    const int nf0 = m->nf;
+    if (nf0 <= 0) return 0;
+    if (slide < -0.49f) slide = -0.49f;
+    if (slide > 0.49f) slide = 0.49f;
+
+    LoopCut c;
+    memset(&c, 0, sizeof c);
+    c.m = m; c.nf0 = nf0; c.t = 0.5f + slide;
+    const size_t cap2 = (size_t)(2 * nf0 + 4);
+    int *blk = (int *)malloc(((size_t)nf0 * 5 + cap2 * 3) * sizeof(int));
+    c.inring = (uint8_t *)calloc((size_t)nf0, 1);
+    if (!blk || !c.inring) { free(blk); free(c.inring); return 0; }
+    c.rf = blk; c.eu = c.rf + nf0; c.ew = c.eu + nf0; c.ou = c.ew + nf0; c.ow = c.ou + nf0;
+    c.sa = c.ow + nf0; c.sb = c.sa + cap2; c.sv = c.sb + cap2;
+
+    if (sel_mode == SEL_FACE) {
+        for (int f = 0; f < nf0; f++) {
+            if (!m->fs[f] || m->f[f * 4 + 3] < 0 || c.inring[f]) continue;
+            const int *fv = m->f + f * 4;
+            float l0 = dist3(m->v + fv[0] * 3, m->v + fv[1] * 3);
+            float l1 = dist3(m->v + fv[1] * 3, m->v + fv[2] * 3);
+            int u = l0 >= l1 ? fv[0] : fv[1], w = l0 >= l1 ? fv[1] : fv[2];
+            int g = lc_find_face(m, nf0, u, w, f);
+            lc_walk(&c, f, u, w);
+            lc_walk(&c, g, u, w);
+        }
+    } else {
+        const int ne = m->ne;
+        for (int e = 0; e < ne; e++) {
+            int a = m->e[e * 2], b = m->e[e * 2 + 1];
+            if (!m->vs[a] || !m->vs[b]) continue;
+            int f = lc_find_face(m, nf0, a, b, -1);
+            if (f < 0) continue;
+            int g = lc_find_face(m, nf0, a, b, f);
+            lc_walk(&c, f, a, b);
+            lc_walk(&c, g, a, b);
+        }
+    }
+
+    if (c.nr == 0) { free(blk); free(c.inring); return 0; }
+
+    /* split every ring quad into two quads (winding preserved) */
+    for (int i = 0; i < c.nr; i++) {
+        int f = c.rf[i];
+        int u = c.eu[i], w = c.ew[i], u2 = c.ou[i], w2 = c.ow[i];
+        int si = lc_lookup(&c, u, w), so = lc_lookup(&c, u2, w2);
+        int fwd = lc_opposite(m->f + f * 4, u, w, &u2, &w2);
+        int a0, a1, a2, a3, b0, b1, b2, b3;
+        if (fwd == 1) { a0 = u; a1 = si; a2 = so; a3 = u2; b0 = si; b1 = w; b2 = w2; b3 = so; }
+        else          { a0 = w; a1 = si; a2 = so; a3 = w2; b0 = si; b1 = u; b2 = u2; b3 = so; }
+        if (push_face(m, b0, b1, b2, b3) < 0) break;
+        int *fv = m->f + f * 4;
+        fv[0] = a0; fv[1] = a1; fv[2] = a2; fv[3] = a3;
+    }
+
+    /* triangles touching a split edge become quads (no T-junction cracks) */
+    for (int s = 0; s < c.ns; s++) {
+        for (int f = 0; f < nf0; f++) {
+            if (c.inring[f]) continue;
+            int *fv = m->f + f * 4;
+            if (fv[3] >= 0) continue;
+            for (int k = 0; k < 3; k++) {
+                int p = fv[k], q = fv[(k + 1) % 3], r = fv[(k + 2) % 3];
+                if ((p == c.sa[s] && q == c.sb[s]) || (p == c.sb[s] && q == c.sa[s])) {
+                    fv[0] = p; fv[1] = c.sv[s]; fv[2] = q; fv[3] = r;
+                    break;
+                }
+            }
+        }
+    }
+
+    /* the new loop becomes the selection */
+    memset(m->vs, 0, (size_t)m->nv);
+    memset(m->fs, 0, (size_t)m->nf);
+    for (int s = 0; s < c.ns; s++) m->vs[c.sv[s]] = 1;
+    emesh_flush(m, SEL_VERT);
+    emesh_rebuild_edges(m);
+
+    int cut = c.nr;
+    free(blk);
+    free(c.inring);
+    return cut;
+}
