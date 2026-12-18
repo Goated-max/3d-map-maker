@@ -36,6 +36,23 @@ struct UiState {
     int   do_undo, do_redo;       /* out: one-shot requests */
     int   do_save, do_load;       /* out: one-shot requests */
     int   ol_select, ol_delete;   /* out: block index from outliner, -1 none */
+
+    /* Step 5: power tools */
+    int   tools_open;             /* Array / Mirror / Loop Cut panel visible */
+    int   arr_cnt[3];             /* Array counts X/Y/Z (1..64) */
+    float arr_off[3];             /* Array offsets X/Y/Z in metres */
+    int   do_array, do_array_fit; /* out: one-shot requests */
+    int   do_mirror;              /* out: 0 none, 1..3 = mirror X/Y/Z */
+    int   do_loopcut;             /* out: one-shot request */
+    int   lc_active;              /* in: a loop cut can still be slid */
+    int   lc_changed;             /* out: slide slider moved */
+    float lc_slide;               /* -0.5 .. +0.5 */
+
+    /* Step 5: walk / playtest */
+    int   walk_on;                /* in: first-person mode active */
+    int   do_walk;                /* out: toggle request */
+    int   joy_on, jump_down;      /* in: touch state for drawing */
+    float joy_ox, joy_oy, joy_kx, joy_ky; /* in: stick base / knob in pixels */
 };
 
 bool  ui_init(SDL_Window *win, SDL_GLContext ctx, float dp);
