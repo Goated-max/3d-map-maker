@@ -15,33 +15,42 @@ static size_t mesh_bytes(const EditableMesh *m) {
     return sizeof *m + (size_t)m->nv * 13u + (size_t)m->nf * 17u + (size_t)m->ne * 8u;
 }
 
-/* Deep copy blocks + the edited meshes they reference, compacting mesh indices. */
+/* Deep copy blocks + the edited meshes they reference. Linked instances keep sharing one mesh copy. */
 static int snap_from(UndoSnap *d, const MapBlock *b, int nb, const EditableMesh *m, int nm) {
     int need = 0;
+    int *map = NULL;
     memset(d, 0, sizeof *d);
-    for (int i = 0; i < nb; i++)
-        if (b[i].mesh >= 0 && b[i].mesh < nm && m[b[i].mesh].v) need++;
+    if (nm > 0) {
+        map = (int *)malloc((size_t)nm * sizeof(int));
+        if (!map) return 0;
+        for (int i = 0; i < nm; i++) map[i] = -1;
+    }
+    for (int i = 0; i < nb; i++) {
+        int mi = b[i].mesh;
+        if (mi >= 0 && mi < nm && m[mi].v && map[mi] < 0) map[mi] = need++;
+    }
     if (nb > 0) {
         d->b = (MapBlock *)malloc((size_t)nb * sizeof(MapBlock));
-        if (!d->b) return 0;
+        if (!d->b) { free(map); return 0; }
     }
     if (need > 0) {
         d->m = (EditableMesh *)calloc((size_t)need, sizeof(EditableMesh));
-        if (!d->m) { free(d->b); memset(d, 0, sizeof *d); return 0; }
+        if (!d->m) { free(d->b); free(map); memset(d, 0, sizeof *d); return 0; }
     }
     d->nb = nb;
+    d->nm = need;
     d->bytes = (size_t)nb * sizeof(MapBlock);
+    for (int j = 0; j < nm; j++) {
+        if (map[j] < 0) continue;
+        if (!emesh_copy(&d->m[map[j]], &m[j])) { free(map); snap_free(d); return 0; }
+        d->bytes += mesh_bytes(&d->m[map[j]]);
+    }
     for (int i = 0; i < nb; i++) {
         int mi = b[i].mesh;
         d->b[i] = b[i];
-        if (mi >= 0 && mi < nm && m[mi].v) {
-            if (!emesh_copy(&d->m[d->nm], &m[mi])) { snap_free(d); return 0; }
-            d->bytes += mesh_bytes(&d->m[d->nm]);
-            d->b[i].mesh = d->nm++;
-        } else {
-            d->b[i].mesh = -1;
-        }
+        d->b[i].mesh = (mi >= 0 && mi < nm && m[mi].v) ? map[mi] : -1;
     }
+    free(map);
     return 1;
 }
 
