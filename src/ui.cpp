@@ -2,16 +2,18 @@
 #include "map_scene.h"
 #include "export.h"
 #include "undo.h"
+#include "walk_mode.h"
 #include "imgui.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl3.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 static float  s_dp = 1.0f;
 static bool   s_modal = false;
 static ImVec2 s_tb0, s_tb1, s_sb0, s_sb1, s_pl0, s_pl1, s_mn0, s_mn1;
-static ImVec2 s_cl0, s_cl1, s_ol0, s_ol1, s_ob0, s_ob1;
+static ImVec2 s_cl0, s_cl1, s_ol0, s_ol1, s_ob0, s_ob1, s_tl0, s_tl1;
 static char   s_toast[320];
 static Uint32 s_toast_t = 0;
 static int    s_col = 0;
@@ -92,8 +94,8 @@ bool ui_hit(float x, float y) {
     if (s_modal) return true;
     return in_rect(x, y, s_tb0, s_tb1) || in_rect(x, y, s_sb0, s_sb1) ||
            in_rect(x, y, s_pl0, s_pl1) || in_rect(x, y, s_mn0, s_mn1) ||
-           in_rect(x, y, s_cl0, s_cl1) || in_rect(x, y, s_ol0, s_ol1) ||
-           in_rect(x, y, s_ob0, s_ob1);
+           in_rect(x, y, s_cl0, s_cl1) || in_rect(x, y, s_tl0, s_tl1) ||
+           in_rect(x, y, s_ol0, s_ol1) || in_rect(x, y, s_ob0, s_ob1);
 }
 
 bool ui_wants_text() { return ImGui::GetIO().WantTextInput; }
@@ -150,6 +152,76 @@ static void paint_selected(MapScene *sc, const float c[3]) {
         if (sc->d[i].selected) memcpy(sc->d[i].color, c, 3 * sizeof(float));
 }
 
+/* "Label  [-] value [+]" rows, 44dp targets */
+static void step_row_i(const char *label, int *v, int lo, int hi, float dp, float btn) {
+    ImGui::PushID(label);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(96.0f * dp);
+    if (cbtn("-", ImVec2(btn, btn), false) && *v > lo) (*v)--;
+    ImGui::SameLine();
+    char t[16];
+    snprintf(t, sizeof t, "%d", *v);
+    ImGui::BeginDisabled();
+    ImGui::Button(t, ImVec2(64.0f * dp, btn));
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (cbtn("+", ImVec2(btn, btn), false) && *v < hi) (*v)++;
+    ImGui::PopID();
+}
+
+static void step_row_f(const char *label, float *v, float step, float lo, float hi, float dp, float btn) {
+    ImGui::PushID(label);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(96.0f * dp);
+    if (cbtn("-", ImVec2(btn, btn), false)) { *v -= step; if (*v < lo) *v = lo; }
+    ImGui::SameLine();
+    char t[24];
+    snprintf(t, sizeof t, "%.2f", *v);
+    ImGui::BeginDisabled();
+    ImGui::Button(t, ImVec2(64.0f * dp, btn));
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (cbtn("+", ImVec2(btn, btn), false)) { *v += step; if (*v > hi) *v = hi; }
+    ImGui::PopID();
+}
+
+static void draw_toast(const ImVec2 &disp, float bottom, float dp, ImGuiWindowFlags fl) {
+    if (s_toast[0] && (SDL_GetTicks() - s_toast_t) < 5000) {
+        ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, bottom - 12.0f * dp), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+        ImGui::Begin("##toast", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs);
+        ImGui::PushTextWrapPos(disp.x * 0.8f);
+        ImGui::TextUnformatted(s_toast);
+        ImGui::PopTextWrapPos();
+        ImGui::End();
+    }
+}
+
+/* translucent joystick, Jump button and crosshair for playtest mode (drawn on the foreground list) */
+static void draw_walk_hud(const UiState *st, float dp, const ImVec2 &disp) {
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    WalkCircle j, jp;
+    walk_layout_joy((int)disp.x, (int)disp.y, dp, &j);
+    walk_layout_jump((int)disp.x, (int)disp.y, dp, &jp);
+
+    const float bx = st->joy_on ? st->joy_ox : j.cx, by = st->joy_on ? st->joy_oy : j.cy;
+    float dx = st->joy_on ? st->joy_kx - bx : 0.0f, dy = st->joy_on ? st->joy_ky - by : 0.0f;
+    const float l = sqrtf(dx * dx + dy * dy);
+    if (l > j.r) { dx *= j.r / l; dy *= j.r / l; }
+    dl->AddCircleFilled(ImVec2(bx, by), j.r, IM_COL32(255, 255, 255, 36), 40);
+    dl->AddCircle(ImVec2(bx, by), j.r, IM_COL32(255, 255, 255, 90), 40, 2.0f * dp);
+    dl->AddCircleFilled(ImVec2(bx + dx, by + dy), j.r * 0.45f, IM_COL32(255, 255, 255, st->joy_on ? 130 : 70), 32);
+
+    dl->AddCircleFilled(ImVec2(jp.cx, jp.cy), jp.r, st->jump_down ? IM_COL32(56, 112, 220, 180) : IM_COL32(255, 255, 255, 44), 40);
+    dl->AddCircle(ImVec2(jp.cx, jp.cy), jp.r, IM_COL32(255, 255, 255, 100), 40, 2.0f * dp);
+    const char *lbl = "Jump";
+    ImVec2 ts = ImGui::CalcTextSize(lbl);
+    dl->AddText(ImVec2(jp.cx - ts.x * 0.5f, jp.cy - ts.y * 0.5f), IM_COL32(255, 255, 255, 210), lbl);
+
+    dl->AddCircleFilled(ImVec2(disp.x * 0.5f, disp.y * 0.5f), 3.0f * dp, IM_COL32(255, 255, 255, 170), 12);
+}
+
 void ui_frame(UiState *st, const OrbitCam *cam, MapScene *scene, Undo *undo) {
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL2_NewFrame();
@@ -163,6 +235,22 @@ void ui_frame(UiState *st, const OrbitCam *cam, MapScene *scene, Undo *undo) {
                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                 ImGuiWindowFlags_NoNav;
 
+    /* ---- first-person playtest: only an Exit button + touch HUD ---- */
+    if (st->walk_on) {
+        s_modal = false;
+        s_sb0 = s_sb1 = s_pl0 = s_pl1 = s_mn0 = s_mn1 = ImVec2(0, 0);
+        s_cl0 = s_cl1 = s_ol0 = s_ol1 = s_ob0 = s_ob1 = s_tl0 = s_tl1 = ImVec2(0, 0);
+        ImGui::SetNextWindowPos(ImVec2(12.0f * dp, 12.0f * dp));
+        ImGui::Begin("##walkbar", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize);
+        if (ImGui::Button("Exit Playtest (P)", ImVec2(0, btn))) st->do_walk = 1;
+        grab_rect(s_tb0, s_tb1);
+        ImGui::End();
+        draw_walk_hud(st, dp, disp);
+        draw_toast(disp, disp.y, dp, fl);
+        ImGui::Render();
+        return;
+    }
+
     /* ---- floating top bar ---- */
     ImGui::SetNextWindowPos(ImVec2(12.0f * dp, 12.0f * dp));
     ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(disp.x - 24.0f * dp, disp.y));
@@ -175,15 +263,20 @@ void ui_frame(UiState *st, const OrbitCam *cam, MapScene *scene, Undo *undo) {
         if (bar_btn("Redo", btn, limit, first, false, st->can_redo != 0)) st->do_redo = 1;
         if (bar_btn("Add Piece", btn, limit, first, st->add_open != 0, !edit)) {
             st->add_open = !st->add_open;
-            if (st->add_open) st->color_open = 0;
+            if (st->add_open) { st->color_open = 0; st->tools_open = 0; }
         }
         if (bar_btn(edit ? "Object Mode" : "Edit Mode", btn, limit, first, edit, edit || st->block_sel != 0)) st->do_edit = 1;
         if (bar_btn("Duplicate", btn, limit, first, false, !edit && st->block_sel != 0)) st->do_dup = 1;
         if (bar_btn("Delete", btn, limit, first, false, st->has_sel != 0)) st->do_del = 1;
         if (bar_btn("Color", btn, limit, first, st->color_open != 0, st->block_sel != 0)) {
             st->color_open = !st->color_open;
-            if (st->color_open) st->add_open = 0;
+            if (st->color_open) { st->add_open = 0; st->tools_open = 0; }
         }
+        if (bar_btn("Tools", btn, limit, first, st->tools_open != 0, edit || st->block_sel != 0)) {
+            st->tools_open = !st->tools_open;
+            if (st->tools_open) { st->add_open = 0; st->color_open = 0; }
+        }
+        if (bar_btn("Walk (P)", btn, limit, first, false, true)) st->do_walk = 1;
         if (bar_btn("Save Project", btn, limit, first, false, true)) st->do_save = 1;
         if (bar_btn("Load Project", btn, limit, first, false, true)) st->do_load = 1;
         if (bar_btn("Export", btn, limit, first, st->export_open != 0, st->n_blocks > 0)) st->export_open = 1;
@@ -208,6 +301,7 @@ void ui_frame(UiState *st, const OrbitCam *cam, MapScene *scene, Undo *undo) {
         if (pbtn("Extrude", bs, false, st->has_sel != 0)) st->do_extrude = 1;
         if (pbtn("Delete", bs, false, st->has_sel != 0)) st->do_del = 1;
         if (pbtn("Multi", bs, st->multi != 0)) st->multi = !st->multi;
+        if (pbtn("Loop Cut", bs, st->lc_active != 0, st->has_sel != 0)) st->do_loopcut = 1;
     } else {
         for (int t = 0; t < 4; t++)
             if (pbtn(kToolLbl[t], bs, st->tool == t)) st->tool = t;
@@ -282,6 +376,48 @@ void ui_frame(UiState *st, const OrbitCam *cam, MapScene *scene, Undo *undo) {
         ImGui::End();
     } else {
         s_cl0 = s_cl1 = ImVec2(0, 0);
+    }
+
+    /* ---- Tools panel: Array / Mirror (object mode), Loop Cut / Mirror (edit mode) ---- */
+    if (st->tools_open && (edit || st->block_sel)) {
+        const float hw = 134.0f * dp;
+        const float step = kSnap[st->snap_idx < 0 || st->snap_idx > 2 ? 1 : st->snap_idx];
+        ImGui::SetNextWindowPos(ImVec2(s_pl1.x + 8.0f * dp, py));
+        ImGui::Begin("##tools", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize);
+        if (!edit) {
+            static const char *cl[3] = { "Count X", "Count Y", "Count Z" };
+            static const char *ol[3] = { "Offset X", "Offset Y", "Offset Z" };
+            ImGui::TextUnformatted("Array (linked copies)");
+            for (int k = 0; k < 3; k++) step_row_i(cl[k], &st->arr_cnt[k], 1, 64, dp, btn);
+            for (int k = 0; k < 3; k++) step_row_f(ol[k], &st->arr_off[k], step, -100.0f, 100.0f, dp, btn);
+            if (ImGui::Button("Fit Size", ImVec2(hw, btn))) st->do_array_fit = 1;
+            ImGui::SameLine();
+            if (ImGui::Button("Apply Array", ImVec2(hw, btn))) st->do_array = 1;
+            ImGui::Separator();
+            ImGui::TextUnformatted("Mirror piece (local axis)");
+        } else {
+            ImGui::TextUnformatted("Loop Cut (Ctrl+R)");
+            if (!st->has_sel) ImGui::BeginDisabled();
+            if (ImGui::Button("Loop Cut", ImVec2(2.0f * hw + ImGui::GetStyle().ItemSpacing.x, btn))) st->do_loopcut = 1;
+            if (!st->has_sel) ImGui::EndDisabled();
+            if (!st->lc_active) ImGui::BeginDisabled();
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(16.0f * dp, 14.5f * dp));
+            ImGui::SetNextItemWidth(2.0f * hw + ImGui::GetStyle().ItemSpacing.x);
+            if (ImGui::SliderFloat("##slide", &st->lc_slide, -0.5f, 0.5f, "Slide %.2f")) st->lc_changed = 1;
+            ImGui::PopStyleVar();
+            if (!st->lc_active) ImGui::EndDisabled();
+            ImGui::Separator();
+            ImGui::TextUnformatted("Mirror mesh (local axis)");
+        }
+        static const char *ml[3] = { "Mirror X", "Mirror Y", "Mirror Z" };
+        for (int k = 0; k < 3; k++) {
+            if (k) ImGui::SameLine();
+            if (ImGui::Button(ml[k], ImVec2(86.0f * dp, btn))) st->do_mirror = k + 1;
+        }
+        grab_rect(s_tl0, s_tl1);
+        ImGui::End();
+    } else {
+        s_tl0 = s_tl1 = ImVec2(0, 0);
     }
 
     /* ---- bottom status bar ---- */
@@ -418,14 +554,7 @@ void ui_frame(UiState *st, const OrbitCam *cam, MapScene *scene, Undo *undo) {
     }
 
     /* ---- toast ---- */
-    if (s_toast[0] && (SDL_GetTicks() - s_toast_t) < 5000) {
-        ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y - sh - 12.0f * dp), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
-        ImGui::Begin("##toast", nullptr, fl | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs);
-        ImGui::PushTextWrapPos(disp.x * 0.8f);
-        ImGui::TextUnformatted(s_toast);
-        ImGui::PopTextWrapPos();
-        ImGui::End();
-    }
+    draw_toast(disp, disp.y - sh, dp, fl);
 
     ImGui::Render();
 }
