@@ -129,9 +129,81 @@ int scene_duplicate(MapScene *s, int idx) {
 
 void scene_remove(MapScene *s, int idx) {
     if (idx < 0 || idx >= s->n) return;
-    if (s->d[idx].mesh >= 0) emesh_free(&s->m[s->d[idx].mesh]);
+    int mi = s->d[idx].mesh;
+    if (mi >= 0 && mi < s->nm) {
+        int shared = 0; /* linked instances keep the mesh alive */
+        for (int i = 0; i < s->n; i++)
+            if (i != idx && s->d[i].mesh == mi) { shared = 1; break; }
+        if (!shared) emesh_free(&s->m[mi]);
+    }
     memmove(&s->d[idx], &s->d[idx + 1], (size_t)(s->n - idx - 1) * sizeof(MapBlock));
     s->n--;
+}
+
+int scene_array(MapScene *s, int idx, int cx, int cy, int cz, float ox, float oy, float oz) {
+    if (idx < 0 || idx >= s->n) return -1;
+    if (cx < 1) cx = 1;
+    if (cy < 1) cy = 1;
+    if (cz < 1) cz = 1;
+    if (cx > MAX_BLOCKS || cy > MAX_BLOCKS || cz > MAX_BLOCKS) return -1;
+    long long total = (long long)cx * cy * cz;
+    if (total - 1 > (long long)(MAX_BLOCKS - s->n)) return -1;
+    const MapBlock src = s->d[idx];
+    int added = 0;
+    for (int iz = 0; iz < cz; iz++)
+        for (int iy = 0; iy < cy; iy++)
+            for (int ix = 0; ix < cx; ix++) {
+                if (!ix && !iy && !iz) continue;
+                if (!scene_grow(s)) return added > 0 ? added : -1;
+                MapBlock *b = &s->d[s->n];
+                *b = src;
+                b->selected = 0;
+                b->pos[0] += (float)ix * ox;
+                b->pos[1] += (float)iy * oy;
+                b->pos[2] += (float)iz * oz;
+                snprintf(b->name, sizeof b->name, "%.17s.%u", src.name, (unsigned)(added + 1) & 0x3FFFu);
+                s->n++;
+                added++;
+            }
+    return added;
+}
+
+int scene_mirror_selected(MapScene *s, int axis) {
+    if (axis < 0 || axis > 2) return -1;
+    for (int i = 0; i < s->n; i++)
+        if (s->d[i].selected && scene_make_editable(s, i) < 0) return -1;
+    uint8_t *done = (uint8_t *)calloc(s->nm > 0 ? (size_t)s->nm : 1u, 1);
+    if (!done) return -1;
+    int n = 0;
+    for (int i = 0; i < s->n; i++) {
+        int mi = s->d[i].mesh;
+        if (!s->d[i].selected || mi < 0 || mi >= s->nm || done[mi]) continue;
+        done[mi] = 1;
+        if (emesh_mirror(&s->m[mi], axis)) n++;
+    }
+    free(done);
+    return n;
+}
+
+void scene_block_extent(const MapScene *s, int idx, float ext[3]) {
+    ext[0] = ext[1] = ext[2] = 0.0f;
+    if (idx < 0 || idx >= s->n) return;
+    const MapBlock *b = &s->d[idx];
+    const EditableMesh *em = (b->mesh >= 0 && b->mesh < s->nm && s->m[b->mesh].v) ? &s->m[b->mesh] : NULL;
+    float m[16], mn[3] = { 1e30f, 1e30f, 1e30f }, mx[3] = { -1e30f, -1e30f, -1e30f };
+    block_matrix(b, m, NULL);
+    int n = em ? em->nv : 8;
+    for (int k = 0; k < n; k++) {
+        float l[3];
+        if (em) { l[0] = em->v[k * 3]; l[1] = em->v[k * 3 + 1]; l[2] = em->v[k * 3 + 2]; }
+        else { l[0] = (k & 1) ? 0.5f : -0.5f; l[1] = (k & 2) ? 0.5f : -0.5f; l[2] = (k & 4) ? 1.0f : 0.0f; }
+        for (int a = 0; a < 3; a++) {
+            float w = m[a] * l[0] + m[4 + a] * l[1] + m[8 + a] * l[2] + m[12 + a];
+            if (w < mn[a]) mn[a] = w;
+            if (w > mx[a]) mx[a] = w;
+        }
+    }
+    for (int a = 0; a < 3; a++) ext[a] = mx[a] - mn[a];
 }
 
 void scene_select_only(MapScene *s, int idx) {
