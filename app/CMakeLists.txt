@@ -62,6 +62,7 @@ add_library(main SHARED
   ${SRC}/mesh_edit.c
   ${SRC}/undo.c
   ${SRC}/project_io.c
+  ${SRC}/walk_mode.c
   ${SRC}/export.c
   ${SRC}/select.c
   ${SRC}/viewport.c
