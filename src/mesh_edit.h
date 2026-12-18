@@ -49,6 +49,9 @@ void emesh_op_move(EditableMesh *m, const EditableMesh *base, const Xf *x, const
 void emesh_op_scale(EditableMesh *m, const EditableMesh *base, const Xf *x,
                     const float pivot_w[3], const float f[3], float step);
 
+int  emesh_mirror(EditableMesh *m, int axis);                    /* axis 0=X 1=Y 2=Z (local); flips winding */
+int  emesh_loop_cut(EditableMesh *m, int sel_mode, float slide); /* quads cut (0 = nothing); slide -0.5..0.5 */
+
 #ifdef __cplusplus
 }
 #endif
