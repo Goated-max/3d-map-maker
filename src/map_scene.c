@@ -168,21 +168,100 @@ int scene_array(MapScene *s, int idx, int cx, int cy, int cz, float ox, float oy
     return added;
 }
 
+/* Adds a block that owns *src (moved into a mesh slot, *src is cleared). Identity transform, local-space mesh. */
+int scene_add_mesh(MapScene *s, EditableMesh *src, const char *name, const float col[3], const float pos[3]) {
+    if (!src || !src->v || !scene_grow(s)) return -1;
+    int mi = mesh_slot(s);
+    if (mi < 0) return -1;
+    s->m[mi] = *src;
+    memset(src, 0, sizeof *src);
+    MapBlock *b = &s->d[s->n];
+    memset(b, 0, sizeof *b);
+    b->type = BLK_CUBE;
+    b->mesh = mi;
+    b->visible = 1;
+    b->scale[0] = b->scale[1] = b->scale[2] = 1.0f;
+    memcpy(b->color, col, 3 * sizeof(float));
+    memcpy(b->pos, pos, 3 * sizeof(float));
+    snprintf(b->name, sizeof b->name, "%s", name && name[0] ? name : "Mesh");
+    return s->n++;
+}
+
+static void rot_to_euler(const float R[9], float r[3]) {
+    float sb = -R[6];
+    if (sb > 1.0f) sb = 1.0f;
+    if (sb < -1.0f) sb = -1.0f;
+    r[1] = asinf(sb);
+    if (fabsf(cosf(r[1])) > 1e-4f) {
+        r[0] = atan2f(R[7], R[8]);
+        r[2] = atan2f(R[3], R[0]);
+    } else {
+        r[0] = atan2f(-R[5], R[4]);
+        r[2] = 0.0f;
+    }
+}
+
+/* Mirrors one block across a world plane: X/Y = plane through the world origin, Z = the piece's own mid-height.
+   World' = M*(R*S*v + t). Written as R'*S*(F*v + c*e_k) + t'' with R' = M*R*F_k, so only the mesh is flipped locally
+   and position/rotation absorb the rest. A mesh shared with other blocks is un-linked first. */
+static int mirror_block(MapScene *s, int i, int axis) {
+    if (scene_make_editable(s, i) < 0) return 0;
+    MapBlock *b = &s->d[i];
+    int mi = b->mesh;
+    for (int j = 0; j < s->n; j++) {
+        if (j == i || s->d[j].mesh != mi) continue;
+        int ni = mesh_slot(s);
+        if (ni < 0) return 0;
+        if (!emesh_copy(&s->m[ni], &s->m[mi])) { emesh_free(&s->m[ni]); return 0; }
+        b->mesh = mi = ni;
+        break;
+    }
+    EditableMesh *m = &s->m[mi];
+    if (m->nv <= 0) return 0;
+
+    float R[9], Rn[9], sc[3], t[3], tn[3];
+    block_rot(b, R);
+    for (int a = 0; a < 3; a++) { sc[a] = fmaxf(b->scale[a], 0.01f); t[a] = b->pos[a]; }
+
+    int k = 0;
+    for (int c = 1; c < 3; c++) if (fabsf(R[axis * 3 + c]) > fabsf(R[axis * 3 + k]) + 1e-6f) k = c;
+
+    float lo = 1e30f, hi = -1e30f, zlo = 1e30f, zhi = -1e30f;
+    Xf x;
+    block_xf(b, &x);
+    for (int v = 0; v < m->nv; v++) {
+        float p = m->v[v * 3 + k], w[3];
+        if (p < lo) lo = p;
+        if (p > hi) hi = p;
+        xf_apply(&x, m->v + v * 3, w);
+        if (w[2] < zlo) zlo = w[2];
+        if (w[2] > zhi) zhi = w[2];
+    }
+    const float c = lo + hi;
+    const float plane = axis == 2 ? 0.5f * (zlo + zhi) : 0.0f;
+
+    for (int r = 0; r < 3; r++)
+        for (int q = 0; q < 3; q++)
+            Rn[r * 3 + q] = R[r * 3 + q] * (r == axis ? -1.0f : 1.0f) * (q == k ? -1.0f : 1.0f);
+    for (int a = 0; a < 3; a++) tn[a] = t[a];
+    tn[axis] = 2.0f * plane - t[axis];
+    for (int r = 0; r < 3; r++) tn[r] -= c * sc[k] * Rn[r * 3 + k];
+
+    emesh_flip(m, k, c);
+    rot_to_euler(Rn, b->rot);
+    for (int a = 0; a < 3; a++) b->pos[a] = tn[a];
+    return 1;
+}
+
 int scene_mirror_selected(MapScene *s, int axis) {
     if (axis < 0 || axis > 2) return -1;
-    for (int i = 0; i < s->n; i++)
-        if (s->d[i].selected && scene_make_editable(s, i) < 0) return -1;
-    uint8_t *done = (uint8_t *)calloc(s->nm > 0 ? (size_t)s->nm : 1u, 1);
-    if (!done) return -1;
-    int n = 0;
+    int n = 0, want = 0;
     for (int i = 0; i < s->n; i++) {
-        int mi = s->d[i].mesh;
-        if (!s->d[i].selected || mi < 0 || mi >= s->nm || done[mi]) continue;
-        done[mi] = 1;
-        if (emesh_mirror(&s->m[mi], axis)) n++;
+        if (!s->d[i].selected) continue;
+        want++;
+        if (mirror_block(s, i, axis)) n++;
     }
-    free(done);
-    return n;
+    return want ? n : 0;
 }
 
 void scene_block_extent(const MapScene *s, int idx, float ext[3]) {

@@ -279,6 +279,7 @@ void ui_frame(UiState *st, const OrbitCam *cam, MapScene *scene, Undo *undo) {
         if (bar_btn("Walk (P)", btn, limit, first, false, true)) st->do_walk = 1;
         if (bar_btn("Save Project", btn, limit, first, false, true)) st->do_save = 1;
         if (bar_btn("Load Project", btn, limit, first, false, true)) st->do_load = 1;
+        if (bar_btn("Import", btn, limit, first, false, true)) st->do_load = 1; /* GLB / FBX / OBJ / STL */
         if (bar_btn("Export", btn, limit, first, st->export_open != 0, st->n_blocks > 0)) st->export_open = 1;
         if (bar_btn("Reset View", btn, limit, first, false, true)) st->reset_view = 1;
         if (bar_btn(on ? "Grid: On" : "Grid: Off", btn, limit, first, on, true)) st->show_grid = !st->show_grid;
@@ -394,7 +395,7 @@ void ui_frame(UiState *st, const OrbitCam *cam, MapScene *scene, Undo *undo) {
             ImGui::SameLine();
             if (ImGui::Button("Apply Array", ImVec2(hw, btn))) st->do_array = 1;
             ImGui::Separator();
-            ImGui::TextUnformatted("Mirror piece (local axis)");
+            ImGui::TextUnformatted("Mirror piece (X/Y: world axis, Z: in place)");
         } else {
             ImGui::TextUnformatted("Loop Cut (Ctrl+R)");
             if (!st->has_sel) ImGui::BeginDisabled();

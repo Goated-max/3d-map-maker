@@ -95,20 +95,32 @@ static void push_edge(EditableMesh *m, int a, int b) {
 
 static int face_n(const EditableMesh *m, int f) { return m->f[f * 4 + 3] < 0 ? 3 : 4; }
 
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* O(E log E): collect every face edge as a 64-bit key, sort, drop duplicates. */
 void emesh_rebuild_edges(EditableMesh *m) {
+    size_t tot = 0, n = 0;
     m->ne = 0;
+    for (int f = 0; f < m->nf; f++) tot += (size_t)face_n(m, f);
+    if (!tot) return;
+    uint64_t *k = (uint64_t *)malloc(tot * sizeof(uint64_t));
+    if (!k) return;
     for (int f = 0; f < m->nf; f++) {
         const int *fv = m->f + f * 4;
-        int n = face_n(m, f);
-        for (int k = 0; k < n; k++) {
-            int a = fv[k], b = fv[(k + 1) % n];
+        int fn = face_n(m, f);
+        for (int j = 0; j < fn; j++) {
+            int a = fv[j], b = fv[(j + 1) % fn];
             if (a > b) { int t = a; a = b; b = t; }
-            int dup = 0;
-            for (int e = 0; e < m->ne; e++)
-                if (m->e[e * 2] == a && m->e[e * 2 + 1] == b) { dup = 1; break; }
-            if (!dup) push_edge(m, a, b);
+            k[n++] = ((uint64_t)(uint32_t)a << 32) | (uint32_t)b;
         }
     }
+    qsort(k, n, sizeof(uint64_t), cmp_u64);
+    for (size_t i = 0; i < n; i++)
+        if (i == 0 || k[i] != k[i - 1]) push_edge(m, (int)(k[i] >> 32), (int)(k[i] & 0xFFFFFFFFu));
+    free(k);
 }
 
 int emesh_copy(EditableMesh *d, const EditableMesh *s) {
@@ -487,11 +499,12 @@ void emesh_op_scale(EditableMesh *m, const EditableMesh *base, const Xf *x,
 }
 
 /* ---------------- mirror ---------------- */
-int emesh_mirror(EditableMesh *m, int axis) {
+/* p[axis] = c - p[axis] for every vertex, then reverse every face's winding. */
+int emesh_flip(EditableMesh *m, int axis, float c) {
     if (axis < 0 || axis > 2 || m->nv <= 0) return 0;
     for (int i = 0; i < m->nv; i++) {
         float *p = m->v + i * 3;
-        p[axis] = (axis == 2) ? 1.0f - p[axis] : -p[axis];
+        p[axis] = c - p[axis];
     }
     for (int f = 0; f < m->nf; f++) {
         int *fv = m->f + f * 4;
@@ -504,6 +517,10 @@ int emesh_mirror(EditableMesh *m, int axis) {
         }
     }
     return 1;
+}
+
+int emesh_mirror(EditableMesh *m, int axis) {
+    return emesh_flip(m, axis, axis == 2 ? 1.0f : 0.0f);
 }
 
 /* ---------------- loop cut ---------------- */

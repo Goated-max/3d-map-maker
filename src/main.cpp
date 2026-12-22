@@ -9,6 +9,7 @@
 #include "export.h"
 #include "undo.h"
 #include "project_io.h"
+#include "import.h"
 #include "walk_mode.h"
 #include "viewport.h"
 #include "ui.h"
@@ -718,7 +719,10 @@ static void load_path(const char *path) {
     char msg[320];
     if (g_op.active) op_cancel();
     int pushed = hist_push();
-    if (!project_load_file(&g_scene, path, msg, sizeof msg)) {
+    const int is_map = import_is_project(path);
+    const int ok = is_map ? project_load_file(&g_scene, path, msg, sizeof msg)
+                          : import_file(&g_scene, path, msg, sizeof msg) > 0;
+    if (!ok) {
         if (pushed) undo_drop(&g_hist);
         ui_toast(msg);
         return;
@@ -726,12 +730,13 @@ static void load_path(const char *path) {
     if (g_ui.edit_mode) exit_edit();
     lc_end();
     g_ui.add_open = 0;
+    if (!is_map) scene_select_only(&g_scene, g_scene.n - 1);
     ui_toast(msg);
 }
 
 static void do_load() {
     if (g_op.active) op_cancel();
-    if (project_request_open()) { ui_toast("Choose a .map file to open"); return; }
+    if (project_request_open()) { ui_toast("Choose a file: .map, .glb, .fbx, .obj or .stl"); return; }
     char path[640];
     project_fallback_path(g_ui.export_name, path, sizeof path);
     load_path(path);

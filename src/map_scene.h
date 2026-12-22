@@ -38,9 +38,11 @@ void        block_xf(const MapBlock *b, Xf *x);
 /* Linked array: cx*cy*cz instances of block idx (original stays at 0,0,0), spaced by (ox,oy,oz) in world units.
    Copies share the same mesh slot (zero extra vertex RAM). Returns instances added, 0 if nothing to add, -1 on failure. */
 int         scene_array(MapScene *s, int idx, int cx, int cy, int cz, float ox, float oy, float oz);
-/* Mirror the mesh of every selected block on a local axis (0=X 1=Y 2=Z). Primitives become editable meshes.
-   Linked instances share the mesh, so they flip together. Returns meshes mirrored, -1 on failure. */
+/* Mirror every selected block across a world plane (X/Y: through the origin, Z: its own mid-height).
+   Primitives become editable meshes; shared meshes are un-linked first. Returns blocks mirrored, -1 on failure. */
 int         scene_mirror_selected(MapScene *s, int axis);
+/* Adds a block owning *src (moved in, cleared). Mesh is in block-local space, block at pos with identity rot/scale. */
+int         scene_add_mesh(MapScene *s, EditableMesh *src, const char *name, const float col[3], const float pos[3]);
 /* World-space AABB size of a block (for array spacing). */
 void        scene_block_extent(const MapScene *s, int idx, float ext[3]);
 
