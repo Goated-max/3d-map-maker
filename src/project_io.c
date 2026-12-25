@@ -5,6 +5,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <commdlg.h>
+#endif
 #ifdef __ANDROID__
 #include <jni.h>
 #include <SDL.h>
@@ -369,6 +373,23 @@ int project_request_open(void) {
     (*env)->DeleteLocalRef(env, cls);
     (*env)->DeleteLocalRef(env, act);
     return ok;
+#elif defined(_WIN32)
+    char file[MAX_PATH] = "", dir[MAX_PATH], tmp[MAX_PATH + 32];
+    OPENFILENAMEA o;
+    memset(&o, 0, sizeof o);
+    o.lStructSize = sizeof o;
+    o.lpstrFilter = "3D files\0*.map;*.glb;*.fbx;*.obj;*.stl\0All files\0*.*\0";
+    o.lpstrFile = file;
+    o.nMaxFile = sizeof file;
+    o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    g_open_path[0] = 0;
+    /* hand back a temp copy: the caller deletes the path it receives */
+    if (GetOpenFileNameA(&o) && GetTempPathA(sizeof dir, dir)) {
+        snprintf(tmp, sizeof tmp, "%smesh_open.tmp", dir);
+        if (CopyFileA(file, tmp, FALSE)) snprintf(g_open_path, sizeof g_open_path, "%s", tmp);
+    }
+    g_open_seq++;
+    return 1;
 #else
     return 0;
 #endif

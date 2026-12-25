@@ -74,7 +74,11 @@ bool ui_init(SDL_Window *win, SDL_GLContext ctx, float dp) {
     io.Fonts->AddFontDefault(&fc);
     apply_theme(dp);
     if (!ImGui_ImplSDL2_InitForOpenGL(win, ctx)) return false;
+#ifdef _WIN32
+    if (!ImGui_ImplOpenGL3_Init("#version 120")) return false;
+#else
     if (!ImGui_ImplOpenGL3_Init("#version 100")) return false;
+#endif
     return true;
 }
 

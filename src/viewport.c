@@ -1,5 +1,9 @@
 #include "viewport.h"
+#ifdef _WIN32
+#include "gl_compat.h"
+#else
 #include <GLES2/gl2.h>
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,7 +89,15 @@ static const char *POINT_VS =
 
 static GLuint compile(GLenum type, const char *src) {
     GLuint s = glCreateShader(type);
+#ifdef _WIN32
+    /* GLSL ES 1.00 -> desktop GLSL 1.20: swap the version line, drop the precision line */
+    const char *body = strchr(src, '\n') + 1;
+    if (strncmp(body, "precision", 9) == 0) body = strchr(body, '\n') + 1;
+    const char *parts[2] = { "#version 120\n", body };
+    glShaderSource(s, 2, parts, NULL);
+#else
     glShaderSource(s, 1, &src, NULL);
+#endif
     glCompileShader(s);
     GLint ok = 0;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
@@ -158,6 +170,10 @@ static void build_grid(void) {
 
 int viewport_init(void) {
     memset(&g, 0, sizeof g);
+#ifdef _WIN32
+    if (!gl_compat_load()) return 0;
+    glEnable(0x8642); /* GL_VERTEX_PROGRAM_POINT_SIZE */
+#endif
     if (!prim_build()) return 0;
     g.gridProg = make_prog(GRID_VS, GRID_FS, "aCol");
     g.meshProg = make_prog(MESH_VS, MESH_FS, "aNrm");
